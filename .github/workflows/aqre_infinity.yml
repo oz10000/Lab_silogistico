@@ -1,20 +1,106 @@
-# ══════════════════════════════════════════════════════════════════════════
-#  Lab_silogistico — Backtester Inteligente v8.0
-# ══════════════════════════════════════════════════════════════════════════
-#
-#  Dependencias del backtester_inteligente.py
-#
-#  Instalación local:
-#     pip install -r requirements.txt
-#
-#  El workflow (aqre_infinity.yml) usa `cache: pip` de actions/setup-python@v5,
-#  que REQUIERE este archivo para calcular la cache key.
-#
-# ══════════════════════════════════════════════════════════════════════════
+name: Backtester Inteligente v8.0 — Infinity Ω
 
-# Core numérico + tabular
-numpy>=1.24.0
-pandas>=2.0.0
+on:
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: "Símbolos (coma)"
+        default: "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC"
+      days:
+        description: "Días de velas 1m (default 90 = 3 meses)"
+        default: "90"
+      quick:
+        description: "QUICK mode [0/1]"
+        default: "0"
+  push:
+    branches: [main]
+    paths:
+      - "backtester_inteligente.py"
+      - "requirements.txt"                        # NEW: dispara en cambios a deps
+      - ".github/workflows/aqre_infinity.yml"
 
-# HTTP contra Binance / OKX
-requests>=2.28.0
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      AQRE_SYMBOLS:  ${{ github.event.inputs.symbols || 'BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC' }}
+      AQRE_DAYS:     ${{ github.event.inputs.days    || '90' }}
+      AQRE_QUICK:    ${{ github.event.inputs.quick   || '0' }}
+      AQRE_FORCE_DL: "0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt   # NEW: path explícito
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt            # NEW: usa requirements.txt
+
+      - name: Compute cache key (velas)
+        id: cachekey
+        run: |
+          SYMS_SAFE=$(echo "$AQRE_SYMBOLS" | tr ',' '-')
+          SAFE_KEY="bi-v8-${SYMS_SAFE}-d${AQRE_DAYS}"
+          SAFE_KEY="${SAFE_KEY:0:120}"
+          echo "key=${SAFE_KEY}" >> $GITHUB_OUTPUT
+
+      - name: Cache velas
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: ${{ steps.cachekey.outputs.key }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.cachekey.outputs.key }}-
+            bi-v8-
+
+      - name: Self-test
+        run: python backtester_inteligente.py --test
+
+      - name: Run Backtester (90 days + LONG/SHORT labs)
+        run: python backtester_inteligente.py --days ${{ env.AQRE_DAYS }}
+
+      - name: List output files BEFORE upload
+        if: always()
+        run: |
+          echo "=== PWD ==="
+          pwd
+          echo "=== Files in root ==="
+          ls -la *.zip *.json *.csv *.txt 2>&1 || true
+          echo "=== Contents of ZIP ==="
+          unzip -l daps_v8_infinity_report.zip 2>&1 || true
+
+      - name: Upload ZIP artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daps-v8-infinity-${{ github.run_number }}
+          path: daps_v8_infinity_report.zip
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload JSON (backup)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daps-v8-json-${{ github.run_number }}
+          path: report_full.json
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload Philosophy TXT
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daps-v8-philosophy-${{ github.run_number }}
+          path: philosophical_analysis.txt
+          retention-days: 90
+          if-no-files-found: warn
