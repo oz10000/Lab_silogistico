@@ -45,13 +45,24 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # ─── FIX v9.0.1: sanitize cache key (commas → hyphens) ───
+      - name: Compute cache key
+        id: cachekey
+        run: |
+          SYMS_SAFE=$(echo "$AQRE_SYMBOLS" | tr ',' '-')
+          SAFE_KEY="bi-v9-${SYMS_SAFE}-d${AQRE_DAYS}"
+          SAFE_KEY="${SAFE_KEY:0:120}"
+          echo "key=${SAFE_KEY}" >> $GITHUB_OUTPUT
+          echo "→ cache key: ${SAFE_KEY}"
+
       - name: Cache velas
         uses: actions/cache@v4
+        continue-on-error: true      # ← FIX: cache no bloquea el run si falla
         with:
           path: cache
-          key: bi-v9-${{ env.AQRE_SYMBOLS }}-d${{ env.AQRE_DAYS }}-${{ github.run_id }}
+          key: ${{ steps.cachekey.outputs.key }}-${{ github.run_id }}
           restore-keys: |
-            bi-v9-${{ env.AQRE_SYMBOLS }}-d${{ env.AQRE_DAYS }}-
+            ${{ steps.cachekey.outputs.key }}-
             bi-v9-
 
       - name: Self-test
@@ -63,7 +74,11 @@ jobs:
       - name: List output files
         if: always()
         run: |
-          ls -la *.zip *.json *.txt 2>&1 || true
+          echo "=== PWD ==="
+          pwd
+          echo "=== Files in root ==="
+          ls -la *.zip *.json *.txt *.csv 2>&1 || true
+          echo "=== Contents of ZIP ==="
           unzip -l daps_v9_infinity_alfa.zip 2>&1 || true
 
       - name: Upload ZIP
