@@ -1,0 +1,20 @@
+# ══════════════════════════════════════════════════════════════════════════
+#  Lab_silogistico — Backtester Inteligente v8.0
+# ══════════════════════════════════════════════════════════════════════════
+#
+#  Dependencias del backtester_inteligente.py
+#
+#  Instalación local:
+#     pip install -r requirements.txt
+#
+#  El workflow (aqre_infinity.yml) usa `cache: pip` de actions/setup-python@v5,
+#  que REQUIERE este archivo para calcular la cache key.
+#
+# ══════════════════════════════════════════════════════════════════════════
+
+# Core numérico + tabular
+numpy>=1.24.0
+pandas>=2.0.0
+
+# HTTP contra Binance / OKX
+requests>=2.28.0
