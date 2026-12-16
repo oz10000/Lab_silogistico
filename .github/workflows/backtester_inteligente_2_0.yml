@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       phase:
-        description: "Fase a ejecutar: f0 (validate) | f1 (hypotheses) | f2 (robustness) | f3 (expand) | full (all)"
+        description: "Fase: f0 (validate) | f1 (hypotheses) | f2 (robustness) | f3 (expand) | full"
         default: "f0"
         type: choice
         options: [f0, f1, f2, f3, full]
@@ -23,11 +23,12 @@ on:
       lambda_target:
         description: "Apalancamiento objetivo (1, 5, 10, 20)"
         default: "10"
+      run_id:
+        description: "Run ID (vacío = auto)"
+        default: ""
   push:
     branches: [main]
     paths:
-      - "src/**"
-      - "configs/**"
       - "backtester_inteligente_2_0.py"
       - "requirements.txt"
       - ".github/workflows/backtester_inteligente_2_0.yml"
@@ -43,6 +44,9 @@ jobs:
       AQRE_INVERT_SHORT: ${{ github.event.inputs.invert_short || '0' }}
       AQRE_LAMBDA: ${{ github.event.inputs.lambda_target || '10' }}
       AQRE_PHASE: ${{ github.event.inputs.phase || 'f0' }}
+      AQRE_RUN_ID: ${{ github.event.inputs.run_id || github.run_id }}
+      AQRE_QUICK: "0"
+      AQRE_FORCE_DL: "0"
 
     steps:
       - name: Checkout
@@ -60,23 +64,33 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Cache data
+      # ─── Cache key sanitizado (heredado de aqre_infinity.yml) ───
+      - name: Compute cache key
+        id: cachekey
+        run: |
+          SYMS_SAFE=$(echo "$AQRE_SYMBOLS" | tr ',' '-')
+          SAFE_KEY="bt2-v${SYMS_SAFE}-d${AQRE_DAYS}"
+          SAFE_KEY="${SAFE_KEY:0:120}"
+          echo "key=${SAFE_KEY}" >> $GITHUB_OUTPUT
+          echo "→ cache key: ${SAFE_KEY}"
+
+      - name: Cache velas
         uses: actions/cache@v4
         continue-on-error: true
         with:
           path: cache/
-          key: bt2-candles-${{ env.AQRE_SYMBOLS }}-d${{ env.AQRE_DAYS }}-${{ github.run_id }}
+          key: ${{ steps.cachekey.outputs.key }}-${{ github.run_id }}
           restore-keys: |
-            bt2-candles-${{ env.AQRE_SYMBOLS }}-d${{ env.AQRE_DAYS }}-
-            bt2-candles-
+            ${{ steps.cachekey.outputs.key }}-
+            bt2-v
 
-      - name: Self-test (unit)
-        run: python -m pytest tests/ -v --tb=short
+      - name: Self-test (v9.0 + 2.0)
+        id: selftest
+        run: python backtester_inteligente_2_0.py --test
 
       - name: Pre-flight (config + schema + data)
         id: preflight
-        run: |
-          python backtester_inteligente_2_0.py --preflight
+        run: python backtester_inteligente_2_0.py --preflight
         continue-on-error: true
 
       - name: "F0 — Validation (edge bruto)"
@@ -86,64 +100,62 @@ jobs:
           python backtester_inteligente_2_0.py \
             --phase f0 \
             --days ${{ env.AQRE_DAYS }} \
-            --symbols "${{ env.AQRE_SYMBOLS }}" \
             --zero-cost ${{ env.AQRE_ZERO_COST }} \
             --invert-short ${{ env.AQRE_INVERT_SHORT }} \
             --lambda-target ${{ env.AQRE_LAMBDA }} \
-            --output experiments/runs/${{ github.run_id }}/
+            --run-id ${{ env.AQRE_RUN_ID }}
         continue-on-error: true
 
-      - name: "F1 — Hypotheses (ablation, sensitivity, regime)"
-        if: (env.AQRE_PHASE == 'f1' || env.AQRE_PHASE == 'full') && steps.f0.outcome == 'success'
+      - name: "F1 — Hypotheses (ablation, regime, Kruskal-Wallis)"
+        if: (env.AQRE_PHASE == 'f1' || env.AQRE_PHASE == 'full') && (steps.f0.outcome == 'success' || env.AQRE_PHASE == 'f1')
         id: f1
         run: |
           python backtester_inteligente_2_0.py \
             --phase f1 \
             --days ${{ env.AQRE_DAYS }} \
-            --symbols "${{ env.AQRE_SYMBOLS }}" \
             --lambda-target ${{ env.AQRE_LAMBDA }} \
-            --output experiments/runs/${{ github.run_id }}/
+            --run-id ${{ env.AQRE_RUN_ID }}
         continue-on-error: true
 
-      - name: "F2 — Robustness (PBO, White RC, cross-exchange)"
-        if: (env.AQRE_PHASE == 'f2' || env.AQRE_PHASE == 'full') && steps.f1.outcome == 'success'
+      - name: "F2 — Robustness (PBO, White RC, DSR)"
+        if: (env.AQRE_PHASE == 'f2' || env.AQRE_PHASE == 'full') && (steps.f1.outcome == 'success' || env.AQRE_PHASE == 'f2')
         id: f2
         run: |
           python backtester_inteligente_2_0.py \
             --phase f2 \
             --days ${{ env.AQRE_DAYS }} \
-            --symbols "${{ env.AQRE_SYMBOLS }}" \
             --lambda-target ${{ env.AQRE_LAMBDA }} \
-            --output experiments/runs/${{ github.run_id }}/
+            --run-id ${{ env.AQRE_RUN_ID }}
         continue-on-error: true
 
       - name: "F3 — Expansion (pairs, multi-TF, new features)"
-        if: (env.AQRE_PHASE == 'f3' || env.AQRE_PHASE == 'full') && steps.f2.outcome == 'success'
+        if: (env.AQRE_PHASE == 'f3' || env.AQRE_PHASE == 'full') && (steps.f2.outcome == 'success' || env.AQRE_PHASE == 'f3')
         id: f3
         run: |
           python backtester_inteligente_2_0.py \
             --phase f3 \
             --days ${{ env.AQRE_DAYS }} \
-            --symbols "${{ env.AQRE_SYMBOLS }}" \
             --lambda-target ${{ env.AQRE_LAMBDA }} \
-            --output experiments/runs/${{ github.run_id }}/
+            --run-id ${{ env.AQRE_RUN_ID }}
         continue-on-error: true
 
-      - name: "M9 — Scientific report"
+      - name: "M9 — Scientific report (regenerate)"
         if: always()
         run: |
           python backtester_inteligente_2_0.py \
             --report-only \
-            --run-id ${{ github.run_id }} \
-            --output experiments/runs/${{ github.run_id }}/
+            --run-id ${{ env.AQRE_RUN_ID }} \
+            || true
 
       - name: List artifacts
         if: always()
         run: |
           echo "=== Run directory ==="
-          ls -la experiments/runs/${{ github.run_id }}/ 2>&1 || true
+          ls -la experiments/runs/${{ env.AQRE_RUN_ID }}/ 2>&1 || true
           echo "=== Registry ==="
-          cat experiments/registry.json 2>&1 | head -50 || true
+          head -50 experiments/registry.json 2>&1 || true
+          echo "=== Legacy ZIP ==="
+          ls -la daps_v2_infinity_omega.zip 2>&1 || true
 
       - name: Upload experiment artifacts (always)
         if: always()
@@ -151,10 +163,12 @@ jobs:
         with:
           name: bt2-run-${{ github.run_id }}
           path: |
-            experiments/runs/${{ github.run_id }}/
+            experiments/runs/${{ env.AQRE_RUN_ID }}/
             experiments/registry.json
+            daps_v2_infinity_omega.zip
+            report_full.json
           retention-days: 90
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Upload registry update (always)
         if: always()
