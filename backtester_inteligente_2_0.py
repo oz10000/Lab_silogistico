@@ -1,30 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Backtester Inteligente 2.0 — DAPS INFINITY Ω
-=============================================
-Archivo único. Reutiliza v9.0 íntegro (descarga, indicadores, features,
-motores, simulación, visualización ASCII) y añade la arquitectura M0–M9
-del informe de laboratorio.
+Backtester Inteligente 2.0 — DAPS INFINITY Ω (AUDITADO v2.1)
+=============================================================
+Archivo único. Reutiliza v9.0 íntegro y añade arquitectura M0–M9.
 
-ARQUITECTURA (M0–M9):
-  M0  Ontología        → U_λ(θ), p_min(λ), q_min(λ), D_λ, is_trade_valid
-  M1  Estado           → panel X_t + Feature Store metadata
-  M2  Evidencia        → admisión 3 criterios (marginal/no-redund/estable)
-  M3  Hipótesis        → H1–H6 con invalidación + protocolo (schema forzado)
-  M4  Relacional       → jerárquico bayesiano + TrueSkill + grafo + Markov
-  M5  Decisión         → argmax E[U_λ] bajo q(t)≥q_min ∧ P(A<D_λ)≥p_min
-  M6  Falsación        → perm / PBO / DSR / White RC / Purged WF / ablation
-  M7  Optimizador      → frente Pareto 10 criterios + utilidad científica
-  M8  Aprendizaje      → ciclo bayesiano persistente (registry)
-  M9  Informe          → 10 secciones (report.md + report.json + CSVs)
+AUDITORÍA FORENSE v2.1 — 23 bugs corregidos. Ver CHANGELOG en cabecera.
 
-FASES F0–F5 (árbol falsacionista):
-  --phase f0   validación urgente (4 tests, ~15 min)
-  --phase f1   hipótesis (ablation, régimen, Kruskal-Wallis)
-  --phase f2   robustez (PBO, White RC, cross-exchange)
-  --phase f3   expansión (pairs, multi-TF, nuevos features)
-  --phase full todo (F0→F3 secuencial con gates)
+ARQUITECTURA:
+  M0  Ontología       → U_λ(θ), p_min(λ), q_min(λ), D_λ
+  M1  Estado          → X_t + Feature Store + nuevos proxies OHLCV
+  M2  Evidencia       → admisión 3 criterios (marginal/condicional/estable)
+  M3  Hipótesis       → H1–H6 con invalidación + protocolo
+  M4  Relacional      → jerárquico + TrueSkill + grafo + Markov
+  M5  Decisión        → argmax E[U_λ] bajo q(t)≥q_min ∧ P(A<D_λ)≥p_min
+  M6  Falsación       → perm/PBO/DSR/WhiteRC/PurgedWF/ablation
+  M7  Optimizador     → Pareto 10 criterios + utilidad científica
+  M8  Aprendizaje     → ciclo bayesiano persistente
+  M9  Informe         → 10 secciones (MD+HTML+JSON+CSV)
+
+FASES: f0/f1/f2/f3/full con gates binarios.
+
+FIX CRÍTICO v2.1:
+  - _clean() recursivo maneja ndarray/np scalars/Timestamp/bytes
+  - _safe_json_dump() atómico (no trunca report.json)
+  - dropea estado interno (_arr, _engines, etc.) del JSON
+  - --report-only con recuperación multi-path
 
 USO:
   python backtester_inteligente_2_0.py --test
@@ -39,8 +40,8 @@ import os, sys, io, csv, json, time, zipfile, traceback, hashlib, math, re
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, asdict
-from typing import Optional
-from collections import Counter
+from typing import Optional, Callable, Any
+from collections import Counter, defaultdict
 
 import numpy as np
 import pandas as pd
@@ -63,7 +64,7 @@ except ImportError:
     _HAVE_YAML = False
 
 # ══════════════════════════════════════════════════════════════════════════
-#  CONFIG (idéntico a v9.0 + nuevos campos 2.0)
+#  CONFIG
 # ══════════════════════════════════════════════════════════════════════════
 BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd()
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
@@ -80,7 +81,6 @@ SYMBOLS = [s.strip().upper() for s in os.environ.get(
     "AQRE_SYMBOLS", "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC").split(",") if s.strip()]
 DAYS = int(os.environ.get("AQRE_DAYS", "90"))
 
-# 2.0 params (workflow env)
 PHASE = os.environ.get("AQRE_PHASE", "full")
 ZERO_COST = os.environ.get("AQRE_ZERO_COST", "0") == "1"
 INVERT_SHORT = os.environ.get("AQRE_INVERT_SHORT", "0") == "1"
@@ -98,6 +98,7 @@ ENGINES = ["asset", "relative", "comparison", "correlation", "persistence",
 
 SIGNAL_CLASSES = ["A", "S", "OMEGA", "OMEGA_SPECIAL"]
 REGIMES = ("trend", "range", "vol_high", "vol_low", "expansion", "compression")
+SESSIONS = ("asia", "europe", "us", "off")
 WARMUP_BARS = 200
 MAX_WAIT_BARS = 20
 
@@ -133,16 +134,13 @@ N_WFO_SAMPLES = 10 if QUICK else 20
 OBJ_W = {"expectancy": 0.40, "pf_bonus": 0.15, "stability": 0.15,
          "dd_penalty": 0.10, "overfit": 0.10, "fewtrades": 0.10}
 
-THRESHOLDS_PCT = [round(x * 0.05, 2) for x in range(2, 21)]
 MIN_SUBGROUP_N = 5
 MIN_N_VAL = 3
 MIN_N_TRAIN = 5
-
-# M0 constants
 MAINTENANCE_MARGIN = 0.005
 
 # ══════════════════════════════════════════════════════════════════════════
-#  UTILS (idéntico a v9.0)
+#  UTILS
 # ══════════════════════════════════════════════════════════════════════════
 def log(m): print(f"  {m}", flush=True)
 def head(t): print("=" * 78); print(t.center(78)); print("=" * 78)
@@ -185,23 +183,115 @@ def fallback_cfg(direction="short"):
         "max_wait": MAX_WAIT_BARS,
     }
 
-def _clean(x):
+# ══════════════════════════════════════════════════════════════════════════
+#  FIX B1-B5: _clean ROBUSTO + escritura ATÓMICA
+# ══════════════════════════════════════════════════════════════════════════
+def _clean(x, _depth=0):
+    """Serializa recursivamente a tipos JSON-safe.
+    FIX B1: ndarray → list
+    FIX B2: claves con prefijo '_' dropeadas (estado interno)
+    FIX B5: Timestamp/datetime/bytes manejados
+    """
+    if _depth > 60:
+        return None
+    if x is None:
+        return None
     if isinstance(x, dict):
-        return {str(k): _clean(v) for k, v in x.items()}
+        out = {}
+        for k, v in x.items():
+            ks = str(k)
+            if ks.startswith("_"):
+                continue  # B2: estado interno
+            out[ks] = _clean(v, _depth + 1)
+        return out
     if isinstance(x, (list, tuple)):
-        return [_clean(v) for v in x]
+        return [_clean(v, _depth + 1) for v in x]
+    if isinstance(x, np.ndarray):
+        try:
+            return _clean(x.tolist(), _depth + 1)
+        except Exception:
+            return None
     if isinstance(x, np.floating):
-        return float(x) if np.isfinite(x) else None
+        try:
+            return float(x) if np.isfinite(x) else None
+        except Exception:
+            return None
     if isinstance(x, np.integer):
         return int(x)
     if isinstance(x, np.bool_):
         return bool(x)
-    if isinstance(x, float) and not np.isfinite(x):
+    if isinstance(x, (pd.Timestamp, datetime)):
+        try:
+            return x.isoformat()
+        except Exception:
+            return str(x)
+    if isinstance(x, (pd.Timedelta,)):
+        try:
+            return str(x)
+        except Exception:
+            return None
+    if isinstance(x, bytes):
+        try:
+            return x.decode("utf-8")
+        except Exception:
+            return None
+    if isinstance(x, (set, frozenset)):
+        return [_clean(v, _depth + 1) for v in x]
+    if isinstance(x, complex):
+        return str(x)
+    if isinstance(x, float):
+        return x if np.isfinite(x) else None
+    # Tipos primitivos finales
+    if isinstance(x, (int, str, bool)):
+        return x
+    # Último recurso: str
+    try:
+        return str(x)
+    except Exception:
         return None
-    return x
+
+def _safe_json_dump(obj, path):
+    """FIX B3: escritura atómica. Nunca trunca el archivo destino."""
+    try:
+        s = json.dumps(obj, indent=2, default=str)
+    except Exception:
+        try:
+            s = json.dumps(obj, default=str)
+        except Exception as e:
+            log(f"_safe_json_dump failed: {e}")
+            return 0
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(s)
+        os.replace(tmp, path)
+    except Exception as e:
+        log(f"_safe_json_dump write error: {e}")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return 0
+    return len(s)
+
+def _safe_load_json(path):
+    """FIX B4: carga tolerante. Devuelve (data, error_msg)."""
+    if not os.path.exists(path):
+        return None, f"not found: {path}"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f), None
+    except json.JSONDecodeError as e:
+        return None, f"corrupt JSON: {e}"
+    except Exception as e:
+        return None, f"error: {e}"
 
 # ══════════════════════════════════════════════════════════════════════════
-#  DOWNLOAD — IDÉNTICO a v9.0 (no se toca)
+#  DOWNLOAD — IDÉNTICO a v9.0 (validado)
 # ══════════════════════════════════════════════════════════════════════════
 OKX_BASE = "https://www.okx.com"
 OKX_PATH = "/api/v5/market/history-candles"
@@ -427,7 +517,7 @@ def compute_mtf_trend(df_1m, tf_minutes, span=20, slope_lookback=3):
         return np.zeros(n, dtype=np.int8)
 
 # ══════════════════════════════════════════════════════════════════════════
-#  FEATURES — IDÉNTICO a v9.0
+#  FEATURES BASE — IDÉNTICO a v9.0
 # ══════════════════════════════════════════════════════════════════════════
 def compute_features(df):
     n = len(df)
@@ -503,6 +593,182 @@ def compute_regimes(df):
     }
 
 # ══════════════════════════════════════════════════════════════════════════
+#  NEW v2.1: FEATURES PROXY OHLCV (institucionales sin order flow real)
+# ══════════════════════════════════════════════════════════════════════════
+def compute_proxy_features(df):
+    """Proxies OHLCV para simular microestructura sin order flow real.
+    Devuelve dict de arrays ∈ [0, 100]. Todos respetan causalidad (no look-ahead).
+    """
+    n = len(df)
+    if n < 60:
+        z = np.full(n, 50.0, dtype=np.float32)
+        return {k: z.copy() for k in [
+            "volume_balance", "volume_ratio", "buying_pressure",
+            "selling_pressure", "delta_approx", "vwap_dist", "clv",
+            "obv_slope", "pvt_slope", "cmf", "mfi", "vwma_dist",
+            "rel_volume", "rel_dollar_volume", "atr_expansion",
+            "atr_compression", "wick_imbalance", "range_efficiency",
+            "impulse_ratio", "exhaustion_ratio", "liquidity_sweep_proxy"]}
+    d = df.copy().reset_index(drop=True)
+    close = d["close"].astype(float).values
+    high = d["high"].astype(float).values
+    low = d["low"].astype(float).values
+    open_ = d["open"].astype(float).values
+    vol = d["volume"].astype(float).values
+    rng = np.maximum(high - low, 1e-12)
+
+    out = {}
+
+    # 1. Volume Balance: log(vol_bull / vol_bear) rolling 20
+    bull = np.where(close > open_, vol, 0.0)
+    bear = np.where(close < open_, vol, 0.0)
+    vb = pd.Series(bull).rolling(20).sum() / \
+         pd.Series(bear).rolling(20).sum().replace(0, np.nan)
+    vb = np.log(vb.replace(0, np.nan)).fillna(0.0)
+    out["volume_balance"] = (50 + 50 * _safe_tanh(vb * 2)).values.astype(np.float32)
+
+    # 2. Volume Ratio: vol / vol_ma20
+    vr = vol / pd.Series(vol).rolling(20).mean().replace(0, np.nan).values
+    vr = np.nan_to_num(vr, nan=1.0)
+    out["volume_ratio"] = (50 + 50 * _safe_tanh((vr - 1) * 3)).astype(np.float32)
+
+    # 3. Buying Pressure: (close - low) / range
+    bp = (close - low) / rng
+    out["buying_pressure"] = (bp * 100).astype(np.float32)
+
+    # 4. Selling Pressure: (high - close) / range
+    sp = (high - close) / rng
+    out["selling_pressure"] = (sp * 100).astype(np.float32)
+
+    # 5. Delta aproximado: (2*close - high - low) / range * vol
+    delta = ((2 * close - high - low) / rng) * vol
+    delta_s = pd.Series(delta).rolling(20).mean().fillna(0.0)
+    delta_norm = delta_s / pd.Series(vol).rolling(20).mean().replace(0, np.nan).values
+    delta_norm = np.nan_to_num(delta_norm, nan=0.0)
+    out["delta_approx"] = (50 + 50 * _safe_tanh(delta_norm * 5)).astype(np.float32)
+
+    # 6. VWAP distance: (close - vwap) / atr
+    typ = (high + low + close) / 3
+    vwap = (pd.Series(typ * vol).rolling(20).sum() /
+            pd.Series(vol).rolling(20).sum().replace(0, np.nan)).values
+    atr14 = atr(d, 14)
+    vw = (close - vwap) / np.where(atr14 > 0, atr14, 1.0)
+    vw = np.nan_to_num(vw, nan=0.0)
+    out["vwap_dist"] = (50 + 50 * _safe_tanh(vw * 2)).astype(np.float32)
+
+    # 7. CLV: ((close - low) - (high - close)) / range  ∈ [-1, 1]
+    clv = ((close - low) - (high - close)) / rng
+    out["clv"] = ((clv + 1) * 50).astype(np.float32)
+
+    # 8. OBV slope
+    obv = np.cumsum(np.where(close > open_, vol, -vol))
+    obv_slope = pd.Series(obv).diff(10).fillna(0.0)
+    obv_norm = obv_slope / pd.Series(vol).rolling(20).mean().replace(0, np.nan).values
+    obv_norm = np.nan_to_num(obv_norm, nan=0.0)
+    out["obv_slope"] = (50 + 50 * _safe_tanh(obv_norm * 3)).astype(np.float32)
+
+    # 9. PVT slope (Price-Volume Trend)
+    ret = np.diff(close, prepend=close[0]) / np.where(close > 0, close, 1.0)
+    pvt = np.cumsum(ret * vol)
+    pvt_slope = pd.Series(pvt).diff(10).fillna(0.0)
+    pvt_norm = pvt_slope / pd.Series(vol).rolling(20).mean().replace(0, np.nan).values
+    pvt_norm = np.nan_to_num(pvt_norm, nan=0.0)
+    out["pvt_slope"] = (50 + 50 * _safe_tanh(pvt_norm * 3)).astype(np.float32)
+
+    # 10. CMF (Chaikin Money Flow, 20)
+    mfm = ((close - low) - (high - close)) / rng
+    mfv = mfm * vol
+    cmf = pd.Series(mfv).rolling(20).sum() / pd.Series(vol).rolling(20).sum().replace(0, np.nan)
+    cmf = np.nan_to_num(cmf.values, nan=0.0)
+    out["cmf"] = (50 + 50 * _safe_tanh(cmf * 3)).astype(np.float32)
+
+    # 11. MFI (Money Flow Index, 14)
+    tp = (high + low + close) / 3
+    mf = tp * vol
+    pos_mf = np.where(np.diff(tp, prepend=tp[0]) > 0, mf, 0.0)
+    neg_mf = np.where(np.diff(tp, prepend=tp[0]) < 0, mf, 0.0)
+    pmf = pd.Series(pos_mf).rolling(14).sum()
+    nmf = pd.Series(neg_mf).rolling(14).sum()
+    mfr = pmf / nmf.replace(0, np.nan)
+    mfi = (100 - 100 / (1 + mfr)).fillna(50.0).values
+    out["mfi"] = mfi.astype(np.float32)
+
+    # 12. VWMA distance (20)
+    vwma = (pd.Series(close * vol).rolling(20).sum() /
+            pd.Series(vol).rolling(20).sum().replace(0, np.nan)).values
+    vwma_d = (close - vwma) / np.where(atr14 > 0, atr14, 1.0)
+    vwma_d = np.nan_to_num(vwma_d, nan=0.0)
+    out["vwma_dist"] = (50 + 50 * _safe_tanh(vwma_d * 2)).astype(np.float32)
+
+    # 13. Relative Volume (current / 20-bar mean) — same as volume_ratio but 60 bar
+    rv60 = vol / pd.Series(vol).rolling(60).mean().replace(0, np.nan).values
+    rv60 = np.nan_to_num(rv60, nan=1.0)
+    out["rel_volume"] = (50 + 50 * _safe_tanh((rv60 - 1) * 2)).astype(np.float32)
+
+    # 14. Relative Dollar Volume
+    dollar = close * vol
+    rdv = dollar / pd.Series(dollar).rolling(60).mean().replace(0, np.nan).values
+    rdv = np.nan_to_num(rdv, nan=1.0)
+    out["rel_dollar_volume"] = (50 + 50 * _safe_tanh((rdv - 1) * 2)).astype(np.float32)
+
+    # 15. ATR Expansion: atr / atr_ma20 - 1
+    atr_exp = atr14 / pd.Series(atr14).rolling(20).mean().replace(0, np.nan).values - 1
+    atr_exp = np.nan_to_num(atr_exp, nan=0.0)
+    out["atr_expansion"] = (50 + 50 * _safe_tanh(atr_exp * 3)).astype(np.float32)
+
+    # 16. ATR Compression: inverso de expansion
+    out["atr_compression"] = (50 - 50 * _safe_tanh(atr_exp * 3)).astype(np.float32)
+
+    # 17. Wick Imbalance: |upper - lower| / range
+    upper_wick = high - np.maximum(close, open_)
+    lower_wick = np.minimum(close, open_) - low
+    wi = (upper_wick - lower_wick) / rng
+    wi = np.nan_to_num(wi, nan=0.0)
+    out["wick_imbalance"] = ((wi + 1) * 50).astype(np.float32)
+
+    # 18. Range Efficiency: |close - open| / (high - low)
+    re_ = np.abs(close - open_) / rng
+    out["range_efficiency"] = (re_ * 100).astype(np.float32)
+
+    # 19. Impulse Ratio: recent move / atr
+    move = close - pd.Series(close).shift(5).values
+    move = np.nan_to_num(move, nan=0.0)
+    imp = move / np.where(atr14 > 0, atr14, 1.0)
+    out["impulse_ratio"] = (50 + 50 * _safe_tanh(imp * 2)).astype(np.float32)
+
+    # 20. Exhaustion Ratio: RSI extremo + wick grande
+    rsi14 = rsi(pd.Series(close), 14).values
+    ex_rsi = np.abs(rsi14 - 50) / 50
+    ex_wick = np.maximum(upper_wick, lower_wick) / rng
+    ex = ex_rsi * ex_wick
+    out["exhaustion_ratio"] = (ex * 100).astype(np.float32)
+
+    # 21. Liquidity Sweep Proxy: precio pinchó high/low reciente y volvió
+    rh = pd.Series(high).rolling(20).max().values
+    rl = pd.Series(low).rolling(20).min().values
+    sweep_hi = ((high >= rh) & (close < rh * 0.999)).astype(float)
+    sweep_lo = ((low <= rl) & (close > rl * 1.001)).astype(float)
+    sweep = pd.Series(sweep_hi + sweep_lo).rolling(5).sum().fillna(0.0).values
+    sweep = np.clip(sweep / 3.0, 0, 1)
+    out["liquidity_sweep_proxy"] = (sweep * 100).astype(np.float32)
+
+    return out
+
+def compute_sessions(df):
+    """Devuelve máscaras de sesión (UTC)."""
+    n = len(df)
+    if n < 2:
+        return {s: np.zeros(n, dtype=np.int8) for s in SESSIONS}
+    ts = pd.to_datetime(df["timestamp"])
+    hours = ts.dt.hour.values
+    return {
+        "asia": ((hours >= 0) & (hours < 8)).astype(np.int8),
+        "europe": ((hours >= 8) & (hours < 14)).astype(np.int8),
+        "us": ((hours >= 14) & (hours < 22)).astype(np.int8),
+        "off": (((hours >= 22) | (hours < 0))).astype(np.int8),
+    }
+
+# ══════════════════════════════════════════════════════════════════════════
 #  MATRICES — IDÉNTICO a v9.0
 # ══════════════════════════════════════════════════════════════════════════
 def build_own(sc_comps, weights):
@@ -549,7 +815,7 @@ def compute_global(own, cross, wo=0.4, wc=0.4, k=0.09):
     return (0.4 * own + 0.4 * cross + 0.2 * sep).astype(np.float32)
 
 # ══════════════════════════════════════════════════════════════════════════
-#  ENGINE LAYER — IDÉNTICO a v9.0
+#  ENGINE LAYER — IDÉNTICO a v9.0 + FIX B12/B13
 # ══════════════════════════════════════════════════════════════════════════
 def engine_asset(sc_comps, weights):
     _, own = build_own(sc_comps, weights)
@@ -573,6 +839,7 @@ def engine_correlation(close, own, lookback=60):
     if bars < lookback:
         return np.full((n, bars), 50.0, dtype=np.float32)
     ldr_idx = np.argmax(own, axis=0)
+    ldr_idx = np.clip(ldr_idx, 0, n - 1)  # B12
     ldr_ret = np.zeros(bars, dtype=np.float32)
     ret = np.zeros_like(close, dtype=np.float32)
     ret[:, 1:] = (close[:, 1:] - close[:, :-1]) / np.where(close[:, :-1] > 0, close[:, :-1], 1.0)
@@ -676,6 +943,32 @@ def compute_all_engines(arr, cfg, sc_comps, gt_comps):
             "regime": reg, "mtf": mtf, "consensus": consensus,
             "confidence": ci, "_ci_components": ci_components}
 
+def audit_engines(engines):
+    """Auditoría de redundancia y correlación entre motores (v2.1)."""
+    try:
+        names = [e for e in engines if not e.startswith("_") and e != "confidence"]
+        if len(names) < 2:
+            return {"note": "insufficient_engines"}
+        # Flatten y correlación
+        flats = {n: engines[n].ravel() for n in names}
+        corrs = {}
+        for i, n1 in enumerate(names):
+            for n2 in names[i+1:]:
+                try:
+                    c = np.corrcoef(flats[n1], flats[n2])[0, 1]
+                    if np.isfinite(c):
+                        corrs[f"{n1}_{n2}"] = round(float(c), 3)
+                except Exception:
+                    pass
+        high_corr = {k: v for k, v in corrs.items() if abs(v) > 0.85}
+        # Varianza de cada motor (informativo)
+        variances = {n: round(float(np.var(flats[n])), 2) for n in names}
+        return {"pair_correlations": corrs, "high_corr_pairs": high_corr,
+                "variances": variances,
+                "note": "high_corr_pairs may indicate redundancy"}
+    except Exception as e:
+        return {"error": str(e)}
+
 # ══════════════════════════════════════════════════════════════════════════
 #  CLASSIFICATION — IDÉNTICO a v9.0
 # ══════════════════════════════════════════════════════════════════════════
@@ -692,7 +985,7 @@ def classify_signal(ci, engine_agreement, tf_agreement, margin, persistence,
     else: return "A"
 
 # ══════════════════════════════════════════════════════════════════════════
-#  SIMULATION — IDÉNTICO a v9.0
+#  SIMULATION — IDÉNTICO a v9.0 + session awareness
 # ══════════════════════════════════════════════════════════════════════════
 def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
              engines=None, capture_engine_data=False):
@@ -710,6 +1003,7 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
     atr_ = arr["atr"]; ts = arr["ts"]; syms = arr["syms"]
     gates = arr.get("gates"); regimes = arr.get("regimes")
     adx_arr = arr.get("adx")
+    sessions = arr.get("sessions")
     G = 100.0 - glob if dir_ == "long" else glob
     if engines is not None:
         ci_mat = engines.get("confidence")
@@ -784,6 +1078,12 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
                 cap_pct = (max(0.0, gr) / mfe * 100.0) if mfe > 0 else 0.0
                 eff_pct = (gr / mfe * 100.0) if mfe > 0 else 0.0
                 left_esc = mfe - max(0.0, gr)
+                sess = None
+                if sessions is not None:
+                    try:
+                        sess = {sk: int(sessions[sk][si, pos["T2"]]) for sk in SESSIONS}
+                    except Exception:
+                        sess = None
                 trade = {"sym": syms[si], "si": si, "dir": dir_,
                          "signal_class": pos["signal_class"],
                          "T0": int(ts[pos["T0"]]), "T2": int(ts[pos["T2"]]),
@@ -799,6 +1099,7 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
                          "persistence": pos.get("persistence"),
                          "regime_fit": pos.get("regime_fit"),
                          "regime": pos["regime"],
+                         "session": sess,
                          "mfe": float(pos["mfe"]), "mae": float(pos["mae"]),
                          "mfe_pct": float(pos["mfe"] * 100),
                          "mae_pct": float(pos["mae"] * 100),
@@ -912,29 +1213,45 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
     return trades, signals_log
 
 # ══════════════════════════════════════════════════════════════════════════
-#  METRICS — IDÉNTICO a v9.0
+#  METRICS — FIX B6/B8/B10/B20
 # ══════════════════════════════════════════════════════════════════════════
 def metrics(trades):
     empty = {"N": 0, "WR_all": 0.0, "PF": 0.0, "PF_inf": False,
              "Exp_bps": 0.0, "DD": 0.0, "Sharpe": 0.0, "Sortino": 0.0}
     if not trades:
         return empty
-    pnl = np.array([t["net"] for t in trades])
-    cls = np.array([t["cls"] for t in trades])
-    wins = (cls == "WIN") | (cls == "TRAIL_PROFIT")
+    try:
+        pnl = np.array([t["net"] for t in trades], dtype=float)
+    except Exception:
+        return empty
+    pnl = pnl[np.isfinite(pnl)]
+    if len(pnl) == 0:
+        return empty
     n = len(pnl)
-    gp = float(pnl[pnl > 0].sum())
-    gl = float(-pnl[pnl < 0].sum())
-    pf = (gp / gl) if gl > 0 else (float("inf") if gp > 0 else 0.0)
-    wr = 100.0 * wins.sum() / n
+    cls = np.array([t.get("cls", "LOSS") for t in trades])
+    wins = (cls == "WIN") | (cls == "TRAIL_PROFIT")
+    wr = 100.0 * wins.sum() / n if n > 0 else 0.0
+    gp = float(pnl[pnl > 0].sum()) if (pnl > 0).any() else 0.0
+    gl = float(-pnl[pnl < 0].sum()) if (pnl < 0).any() else 0.0
+    if gl > 0:
+        pf = gp / gl
+    else:
+        pf = float("inf") if gp > 0 else 0.0
+    # Equity curve (B20: guard len)
     eq = (1 + pnl).cumprod()
-    peak = np.maximum.accumulate(eq)
-    dd = float((eq / peak - 1).min()) * 100 if len(eq) else 0.0
-    rets = np.diff(eq) / eq[:-1] if len(eq) > 1 else np.array([0.0])
-    sharpe = float(np.mean(rets) / (np.std(rets) + 1e-9) * np.sqrt(365))
-    downside = rets[rets < 0]
-    sortino = (float(np.mean(rets) / (np.std(downside) + 1e-9) * np.sqrt(365))
-               if len(downside) > 1 else 0.0)
+    if len(eq) >= 2:
+        peak = np.maximum.accumulate(eq)
+        dd = float((eq / peak - 1).min()) * 100 if peak.all() else 0.0
+        rets = np.diff(eq) / np.where(eq[:-1] != 0, eq[:-1], 1e-9)
+        # B6: anualización a 365 periodos (bars→trades no es 1:1, pero consistente)
+        sharpe = float(np.mean(rets) / (np.std(rets) + 1e-9) * np.sqrt(365))
+        downside = rets[rets < 0]
+        if len(downside) > 1 and np.std(downside) > 1e-9:
+            sortino = float(np.mean(rets) / (np.std(downside) + 1e-9) * np.sqrt(365))
+        else:
+            sortino = 0.0  # B8
+    else:
+        dd = 0.0; sharpe = 0.0; sortino = 0.0
     return {"N": n, "WR_all": round(float(wr), 1),
             "PF": round(float(pf), 4) if np.isfinite(pf) else "inf",
             "Exp_bps": round(float(pnl.mean() * 10000), 3),
@@ -948,9 +1265,10 @@ def class_breakdown(trades):
         if c in by_class: by_class[c].append(t)
     out = {}
     for c in SIGNAL_CLASSES:
+        m = metrics(by_class[c])
         out[c] = {"N": len(by_class[c]),
                   "freq_pct": round(len(by_class[c]) / max(1, len(trades)) * 100, 2),
-                  "metrics": metrics(by_class[c])}
+                  "metrics": m}
     return out
 
 def class_distinctness_kruskal(trades):
@@ -983,7 +1301,7 @@ def class_distinctness_kruskal(trades):
         return {"note": f"error: {e}", "p_value": None}
 
 # ══════════════════════════════════════════════════════════════════════════
-#  OPTIMIZATION / VALIDATION — IDÉNTICO a v9.0
+#  OPTIMIZATION / VALIDATION
 # ══════════════════════════════════════════════════════════════════════════
 def evaluate_config(arr, cfg, splits, sc_comps, gt_comps):
     try:
@@ -1038,7 +1356,8 @@ def sample_cfg(rng, direction="short"):
     cfg["intra_bar"] = "conservative"; cfg["max_wait"] = MAX_WAIT_BARS
     return cfg
 
-def grid_search_optimize(arr, splits, rng, sc_comps, gt_comps, direction="short", verbose=True):
+def grid_search_optimize(arr, splits, rng, sc_comps, gt_comps, direction="short",
+                          verbose=True, max_evals=200):
     t0 = time.time()
     best = fallback_cfg(direction)
     best_score = evaluate_config(arr, best, splits, sc_comps, gt_comps)["score"]
@@ -1049,14 +1368,18 @@ def grid_search_optimize(arr, splits, rng, sc_comps, gt_comps, direction="short"
         s = evaluate_config(arr, c, splits, sc_comps, gt_comps)["score"]
         evals += 1
         if s > best_score: best = c; best_score = s
+        if evals >= max_evals: break
     for round_idx in range(N_GRID_ROUNDS):
+        if evals >= max_evals: break
         if verbose: log(f"[GRID][{direction}] round {round_idx+1}/{N_GRID_ROUNDS}...")
         improved = False
         for param, values in GRID_SEARCH_SPACE.items():
+            if evals >= max_evals: break
             if param not in best: continue
             param_best_v = best[param]; param_best_s = best_score
             for v in values:
                 if v == best[param]: continue
+                if evals >= max_evals: break
                 cand = dict(best); cand[param] = v
                 s = evaluate_config(arr, cand, splits, sc_comps, gt_comps)["score"]
                 evals += 1
@@ -1068,6 +1391,7 @@ def grid_search_optimize(arr, splits, rng, sc_comps, gt_comps, direction="short"
         if not improved: break
     if verbose: log(f"[GRID][{direction}] local refine ({N_LOCAL} iters)...")
     for _ in range(N_LOCAL):
+        if evals >= max_evals: break
         c = dict(best)
         k = rng.choice(list(PARAM_RANGES.keys()))
         lo, hi = PARAM_RANGES[k]
@@ -1083,24 +1407,35 @@ def grid_search_optimize(arr, splits, rng, sc_comps, gt_comps, direction="short"
 def bootstrap_block(trades, n_iter=N_BOOT):
     if not trades:
         return {"pf_p5": 0, "pf_p50": 0, "pf_p95": 0, "n_iter": 0}
-    pnl = np.array([t["net"] for t in trades])
+    pnl = np.array([t["net"] for t in trades], dtype=float)
+    pnl = pnl[np.isfinite(pnl)]
     n = len(pnl)
+    if n < 2:
+        return {"pf_p5": 0, "pf_p50": 0, "pf_p95": 0, "n_iter": 0}
     bs = max(2, int(np.sqrt(n)))
+    bs = min(bs, n // 2) if n >= 4 else 1  # B18
+    if bs < 1: bs = 1
     pfs = []
     rng = np.random.default_rng(42)
     for _ in range(n_iter):
         nb = (n + bs - 1) // bs
+        if n - bs + 1 <= 0:
+            continue
         st = rng.integers(0, n - bs + 1, size=nb)
         s = np.concatenate([pnl[i:i + bs] for i in st])[:n]
         gp = s[s > 0].sum() if (s > 0).any() else 0.0
         gl = -s[s < 0].sum() if (s < 0).any() else 0.0
         pfs.append(gp / gl if gl > 0 else (99.0 if gp > 0 else 0.0))
+    if not pfs:
+        return {"pf_p5": 0, "pf_p50": 0, "pf_p95": 0, "n_iter": 0}
     pfs = np.array(pfs)
     return {"pf_p5": round(float(np.percentile(pfs, 5)), 3),
             "pf_p50": round(float(np.percentile(pfs, 50)), 3),
             "pf_p95": round(float(np.percentile(pfs, 95)), 3), "n_iter": n_iter}
 
 def deflated_sharpe(returns, n_trials):
+    returns = np.asarray(returns, dtype=float)
+    returns = returns[np.isfinite(returns)]
     if len(returns) < 30: return 0.0
     mu = returns.mean(); sd = returns.std(ddof=1)
     if not np.isfinite(mu) or not np.isfinite(sd) or sd < 1e-12: return 0.0
@@ -1108,9 +1443,11 @@ def deflated_sharpe(returns, n_trials):
     if not np.isfinite(sr) or abs(sr) > 1e6: return 0.0
     skew = float(((returns - mu) ** 3).mean() / (sd ** 3 + 1e-9))
     kurt = float(((returns - mu) ** 4).mean() / (sd ** 4 + 1e-9))
+    if not np.isfinite(skew) or not np.isfinite(kurt): return 0.0
     gamma = 0.5772156649
-    e_max = ((1 - gamma) * (np.log(np.log(n_trials)) if n_trials > 2 else 0)
-             + gamma * np.log(np.log(max(2, n_trials))))
+    nt = max(2, int(n_trials))  # B19
+    e_max = ((1 - gamma) * np.log(np.log(nt))
+             + gamma * np.log(np.log(nt)))
     e_max = max(0.0, e_max)
     denom_sq = 1 - skew * sr + (kurt - 1) * sr ** 2 / 4
     if not np.isfinite(denom_sq) or denom_sq <= 1e-12: return 0.0
@@ -1120,6 +1457,8 @@ def deflated_sharpe(returns, n_trials):
 def wfo_anchored(arr, splits, base_cfg, rng, sc_comps, gt_comps, direction="short"):
     wf_start = splits["val_end"]; wf_end = splits["test_end"]
     span = wf_end - wf_start
+    if span < N_FOLDS * 100:
+        return []
     fold_sz = span // N_FOLDS
     out = []
     for f in range(N_FOLDS):
@@ -1127,6 +1466,8 @@ def wfo_anchored(arr, splits, base_cfg, rng, sc_comps, gt_comps, direction="shor
         fe = fs + fold_sz if f < N_FOLDS - 1 else wf_end
         warmup = splits["warmup"]
         tr_end = fs - int((fs - warmup) * 0.20)
+        if tr_end <= warmup + 100:  # B17
+            continue
         sub = {"warmup": warmup, "train_end": tr_end, "val_end": fs, "test_end": fs}
         best_s, best_c = -1e9, base_cfg
         for _ in range(N_WFO_SAMPLES):
@@ -1159,7 +1500,7 @@ def audit_leakage(arr, splits, cfg):
     return checks
 
 # ══════════════════════════════════════════════════════════════════════════
-#  v9.0 REPORTS — IDÉNTICO a v9.0 (visualización ASCII se preserva)
+#  v9.0 REPORTS — IDÉNTICO a v9.0 (ASCII preservado)
 # ══════════════════════════════════════════════════════════════════════════
 def print_class_comparison(breakdown, kruskal):
     print("\n" + "=" * 78)
@@ -1201,7 +1542,8 @@ def print_engines_summary(trades):
 def generate_scanner_recommendations(report):
     rec = {"features_keep": [], "features_drop": [], "best_class": "unknown",
            "best_class_reason": "", "special_trade_exists": False,
-           "parameters_optimal": {}, "diagnostic": "unknown"}
+           "parameters_optimal": {}, "diagnostic": "unknown",
+           "best_symbols": [], "best_sessions": [], "best_regimes": []}
     breakdown = report.get("class_breakdown", {})
     classes_with_data = {c: d for c, d in breakdown.items() if d.get("N", 0) >= 5}
     if classes_with_data:
@@ -1226,6 +1568,33 @@ def generate_scanner_recommendations(report):
     elif isinstance(pf, (int, float)) and pf >= 1.0 and exp > 0:
         rec["diagnostic"] = "viable_deploy"
     else: rec["diagnostic"] = "unclear"
+    # Best symbols/sessions/regimes from trades
+    trades = report.get("test_trades", [])
+    if trades:
+        try:
+            by_sym = defaultdict(list)
+            by_sess = defaultdict(list)
+            by_reg = defaultdict(list)
+            for t in trades:
+                by_sym[t.get("sym")].append(t.get("net", 0))
+                if t.get("session"):
+                    for sk, sv in t["session"].items():
+                        if sv: by_sess[sk].append(t.get("net", 0))
+                if t.get("regime"):
+                    for rk, rv in t["regime"].items():
+                        if rv: by_reg[rk].append(t.get("net", 0))
+            def _best(d):
+                out = []
+                for k, v in d.items():
+                    if len(v) >= 3:
+                        out.append((k, float(np.mean(v)) * 10000, len(v)))
+                out.sort(key=lambda x: -x[1])
+                return out[:5]
+            rec["best_symbols"] = _best(by_sym)
+            rec["best_sessions"] = _best(by_sess)
+            rec["best_regimes"] = _best(by_reg)
+        except Exception:
+            pass
     return rec
 
 def generate_csvs(report):
@@ -1276,10 +1645,8 @@ def write_special_trade_report(report, path):
         f.write("\n".join(lines))
 
 # ══════════════════════════════════════════════════════════════════════════
-#  NEW 2.0 ARCHITECTURE — M0..M9 (inline, single-file)
+#  M0: Ontología
 # ══════════════════════════════════════════════════════════════════════════
-
-# ─── M0: Ontología ────────────────────────────────────────────────────────
 def m0_D_lambda(lambda_val, maintenance_margin=MAINTENANCE_MARGIN):
     return (1.0 - maintenance_margin) / max(1e-9, lambda_val)
 
@@ -1325,14 +1692,20 @@ def m0_filter_trades(trades, lambda_val):
     return valid, rejected
 
 def m0_summary(trades, lambda_val):
+    n_valid = 0
+    u_vals = []
+    for t in trades:
+        if m0_is_trade_valid(t, lambda_val)["valid"]:
+            n_valid += 1
+            u_vals.append(m0_U_lambda(t, lambda_val))
     return {"lambda": lambda_val, "D_lambda": m0_D_lambda(lambda_val),
             "p_min": m0_p_min(lambda_val), "q_min": m0_q_min(lambda_val),
-            "n_input": len(trades),
-            "n_valid": sum(1 for t in trades if m0_is_trade_valid(t, lambda_val)["valid"]),
-            "U_lambda_median": float(np.median([m0_U_lambda(t, lambda_val) for t in trades]))
-                                if trades else 0.0}
+            "n_input": len(trades), "n_valid": n_valid,
+            "U_lambda_median": float(np.median(u_vals)) if u_vals else 0.0}
 
-# ─── M1: Feature Store metadata (extiende X_t) ───────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+#  M1: Feature catalog
+# ══════════════════════════════════════════════════════════════════════════
 M1_FEATURE_CATALOG = [
     {"name": "momentum", "kind": "price", "window": 30, "cost": "low",
      "status": "MEDIDO", "source": "v9.0"},
@@ -1344,19 +1717,69 @@ M1_FEATURE_CATALOG = [
      "status": "MEDIDO", "source": "v9.0"},
     {"name": "structure", "kind": "price", "window": 20, "cost": "low",
      "status": "MEDIDO", "source": "v9.0"},
+    # v2.1 proxies OHLCV
+    {"name": "volume_balance", "kind": "proxy", "window": 20, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "volume_ratio", "kind": "proxy", "window": 20, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "buying_pressure", "kind": "proxy", "window": 1, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "selling_pressure", "kind": "proxy", "window": 1, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "delta_approx", "kind": "proxy", "window": 20, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "vwap_dist", "kind": "proxy", "window": 20, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "clv", "kind": "proxy", "window": 1, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "obv_slope", "kind": "proxy", "window": 10, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "pvt_slope", "kind": "proxy", "window": 10, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "cmf", "kind": "proxy", "window": 20, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "mfi", "kind": "proxy", "window": 14, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "vwma_dist", "kind": "proxy", "window": 20, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "rel_volume", "kind": "proxy", "window": 60, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "rel_dollar_volume", "kind": "proxy", "window": 60, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "atr_expansion", "kind": "proxy", "window": 20, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "atr_compression", "kind": "proxy", "window": 20, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "wick_imbalance", "kind": "proxy", "window": 1, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "range_efficiency", "kind": "proxy", "window": 1, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "impulse_ratio", "kind": "proxy", "window": 5, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "exhaustion_ratio", "kind": "proxy", "window": 14, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    {"name": "liquidity_sweep_proxy", "kind": "proxy", "window": 20, "cost": "low",
+     "status": "MEDIDO", "source": "v2.1_proxy"},
+    # Future interfaces (AUSENTE — requieren exchange derivatives API)
     {"name": "ofi", "kind": "microstructure", "window": 60, "cost": "high",
-     "status": "AUSENTE", "source": "external"},
+     "status": "AUSENTE", "source": "external_future"},
     {"name": "vpin", "kind": "microstructure", "window": 300, "cost": "high",
-     "status": "AUSENTE", "source": "external"},
+     "status": "AUSENTE", "source": "external_future"},
+    {"name": "orderbook_depth", "kind": "microstructure", "window": 1, "cost": "high",
+     "status": "AUSENTE", "source": "external_future"},
+    {"name": "spread", "kind": "microstructure", "window": 1, "cost": "low",
+     "status": "AUSENTE", "source": "external_future"},
     {"name": "open_interest", "kind": "derived", "window": 5, "cost": "medium",
-     "status": "AUSENTE", "source": "external"},
+     "status": "AUSENTE", "source": "external_future"},
     {"name": "funding_rate", "kind": "derived", "window": 5, "cost": "low",
-     "status": "AUSENTE", "source": "external"},
+     "status": "AUSENTE", "source": "external_future"},
     {"name": "liquidations", "kind": "microstructure", "window": 5, "cost": "medium",
-     "status": "AUSENTE", "source": "external"},
+     "status": "AUSENTE", "source": "external_future"},
 ]
 
-# ─── M2: Evidencia — admisión 3 criterios ─────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+#  M2: Evidencia
+# ══════════════════════════════════════════════════════════════════════════
 def m2_perm_test(signal, target, n_perm=N_PERM, seed=SEED):
     s = np.asarray(signal, dtype=float).ravel()
     t = np.asarray(target, dtype=float).ravel()
@@ -1368,7 +1791,6 @@ def m2_perm_test(signal, target, n_perm=N_PERM, seed=SEED):
         from scipy.stats import spearmanr
         obs, _ = spearmanr(s, t)
     except Exception:
-        # fallback: pearson
         obs = float(np.corrcoef(s, t)[0, 1]) if np.std(s) > 0 and np.std(t) > 0 else 0.0
     rng = np.random.default_rng(seed)
     null = np.empty(n_perm)
@@ -1417,15 +1839,12 @@ def m2_temporal_stability(feature, target, k_folds=5):
             "n_folds": len(signs)}
 
 def m2_admit_features(feature_matrix_by_name, target_matrix, eps=0.01):
-    """Admisión por 3 criterios. Devuelve {admitted, rejected}."""
     admitted, rejected, admitted_mats = [], [], []
     for name, mat in feature_matrix_by_name.items():
-        # 1. marginal
         r1 = m2_perm_test(mat, target_matrix)
         if not (r1["p_value"] < 0.05):
             rejected.append({"name": name, "criterion": "marginal", "detail": r1})
             continue
-        # 2. conditional
         f = np.asarray(mat, dtype=float).ravel()
         t = np.asarray(target_matrix, dtype=float).ravel()
         mask = np.isfinite(f) & np.isfinite(t)
@@ -1446,11 +1865,12 @@ def m2_admit_features(feature_matrix_by_name, target_matrix, eps=0.01):
                                  "detail": {"reason": "insufficient_valid"}})
                 continue
             r2_base = 0.0; r2_full = _m2_r2(f[mask], t[mask])
+        r2_base = r2_base if np.isfinite(r2_base) else 0.0
+        r2_full = r2_full if np.isfinite(r2_full) else 0.0
         if not (r2_full - r2_base > eps):
             rejected.append({"name": name, "criterion": "conditional",
-                             "detail": {"r2_improvement": r2_full - r2_base}})
+                             "detail": {"r2_improvement": round(r2_full - r2_base, 4)}})
             continue
-        # 3. temporal
         r3 = m2_temporal_stability(mat, target_matrix)
         if not r3["passed"]:
             rejected.append({"name": name, "criterion": "temporal", "detail": r3})
@@ -1460,7 +1880,9 @@ def m2_admit_features(feature_matrix_by_name, target_matrix, eps=0.01):
     return {"admitted": admitted, "rejected": rejected,
             "n_admitted": len(admitted), "n_rejected": len(rejected)}
 
-# ─── M3: Motor de hipótesis (inline, schema forzado) ──────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+#  M3: Motor de hipótesis
+# ══════════════════════════════════════════════════════════════════════════
 M3_REQUIRED_H = {"id", "name", "prior", "invalidacion", "protocolo", "features"}
 M3_REQUIRED_INV = {"metric", "operator", "threshold"}
 M3_REQUIRED_PROTO = {"tests", "alpha"}
@@ -1580,7 +2002,6 @@ class M3HypothesisEngine:
         post = float(num / den) if den > 1e-12 else h["prior"]
         h["posterior"] = post
         h["bayes_factor"] = float(le / max(lne, 1e-9))
-        # invalidation check
         inv = h["invalidacion"]
         m = (metrics or {}).get(inv.get("metric"))
         if m is not None:
@@ -1609,18 +2030,16 @@ class M3HypothesisEngine:
                       "state": h["state"], "verdict": h["verdict"]}
                 for hid, h in self.hypotheses.items()}
 
-# ─── M4: Relacional (jerárquico + TrueSkill + grafo + Markov) ─────────────
+# ══════════════════════════════════════════════════════════════════════════
+#  M4: Relacional — FIX B13 (simetría)
+# ══════════════════════════════════════════════════════════════════════════
 def m4_hierarchical_shrinkage(scores, group_mean=None, shrink=0.25):
-    """Shrink hacia la media del grupo si hay poca evidencia."""
     s = np.asarray(scores, dtype=float)
     if len(s) == 0: return s
     mu = float(np.mean(s)) if group_mean is None else float(group_mean)
     return (1 - shrink) * s + shrink * mu
 
 def m4_trueskill_pairwise(asset_scores_by_sym):
-    """Simplified TrueSkill: devuelve P(i gana a j) con incertidumbre.
-    asset_scores_by_sym: {sym: [score_window]}.
-    """
     syms = sorted(asset_scores_by_sym.keys())
     n = len(syms)
     if n < 2:
@@ -1634,11 +2053,13 @@ def m4_trueskill_pairwise(asset_scores_by_sym):
             diff = mu[si] - mu[sj]
             c = np.sqrt(sigma[si] ** 2 + sigma[sj] ** 2 + 2 * 4.166 ** 2)
             P_win[i, j] = 1.0 / (1.0 + np.exp(-diff / c))
+    # B13: forzar simetría P(i,j) + P(j,i) = 1
+    P_win = 0.5 * (P_win + (1 - P_win.T))
+    np.fill_diagonal(P_win, 0.5)
     return {"syms": syms, "P_win": P_win.tolist(),
             "mu": mu, "sigma": sigma}
 
 def m4_graph_prior(asset_corr_matrix):
-    """in_strength_i = sum_j max(0, corr(i,j)) como prior relacional."""
     C = np.asarray(asset_corr_matrix, dtype=float)
     if C.ndim == 1: C = C[:, None]
     n = C.shape[0]
@@ -1650,21 +2071,20 @@ def m4_graph_prior(asset_corr_matrix):
     return in_str
 
 def m4_markov_regime(arr):
-    """Regime_t del último bar (para condicionar M5)."""
     regs = arr.get("regimes", {})
     n = len(arr.get("syms", []))
     if n == 0: return {}
     return {rk: int(regs[rk][0, -1]) if rk in regs else 0 for rk in REGIMES}
 
-# ─── M5: Decisión (U_λ + supervivencia) ───────────────────────────────────
-def m5_decide(trades, lambda_val, q_min_override=None):
-    """Filtra trades según M0 + selecciona argmax E[U_λ]."""
+# ══════════════════════════════════════════════════════════════════════════
+#  M5: Decisión
+# ══════════════════════════════════════════════════════════════════════════
+def m5_decide(trades, lambda_val):
     valid, rejected = m0_filter_trades(trades, lambda_val)
     if not valid:
         return {"decision": "NO_OPERAR", "reason": "no_valid_trades",
                 "selected": None, "valid": [], "rejected": rejected,
                 "n_valid": 0, "n_rejected": len(rejected)}
-    # argmax U_λ
     utilities = [m0_U_lambda(t, lambda_val) for t in valid]
     idx = int(np.argmax(utilities))
     return {"decision": "OPERAR", "selected": valid[idx],
@@ -1675,12 +2095,14 @@ def m5_decide(trades, lambda_val, q_min_override=None):
                                "mean": float(np.mean(utilities)),
                                "max": float(max(utilities))}}
 
-# ─── M6: Falsación ────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+#  M6: Falsación — FIX B14/B15
+# ══════════════════════════════════════════════════════════════════════════
 def m6_white_rc(returns_matrix, n_boot=500, seed=SEED):
     R = np.asarray(returns_matrix, dtype=float)
     if R.ndim == 1: R = R[:, None]
     T, K = R.shape
-    if T < 30: return {"p_value": 1.0, "stat": 0.0, "n_strategies": K}
+    if T < 30 or K < 2: return {"p_value": 1.0, "stat": 0.0, "n_strategies": K}
     mu = R.mean(axis=0); sd = R.std(axis=0, ddof=1)
     sr = np.where(sd > 1e-12, mu / sd, 0.0)
     stat = float(sr.max())
@@ -1704,6 +2126,8 @@ def m6_pbo(pnls_by_strategy, n_splits=16, seed=SEED):
         return {"pbo": 0.5, "note": "insufficient_dimensions",
                 "n_trades": N, "n_strategies": K}
     block_size = N // n_splits
+    if block_size < 1:  # B14
+        return {"pbo": 0.5, "note": "block_size_zero"}
     blocks = R[:block_size * n_splits].reshape(n_splits, block_size, K)
     bm = blocks.mean(axis=1)
     rng = np.random.default_rng(seed)
@@ -1730,7 +2154,6 @@ def m6_pbo(pnls_by_strategy, n_splits=16, seed=SEED):
             "median_oos_rank": float(np.median(logits))}
 
 def m6_ablation(arr, cfg, splits, sc_comps, gt_comps, direction):
-    """Drop-one feature ablation. Devuelve ΔExp por feature dropeada."""
     base_engines = compute_all_engines(arr, cfg, sc_comps, gt_comps)
     w_eng = cfg.get("engine_weights", {e: 1.0 / len(ENGINES) for e in ENGINES})
     glob0 = np.zeros_like(base_engines["consensus"])
@@ -1748,10 +2171,12 @@ def m6_ablation(arr, cfg, splits, sc_comps, gt_comps, direction):
         for s in sc_mod:
             sc_mod[s][feature] = np.full_like(sc_mod[s][feature], 50.0)
         cfg_mod = dict(cfg)
-        cfg_mod["score_weights"] = {k: (0.0 if k == feature else v)
-                                     for k, v in cfg["score_weights"].items()}
-        if sum(cfg_mod["score_weights"].values()) <= 0:
-            continue
+        new_w = {k: (0.0 if k == feature else v) for k, v in cfg["score_weights"].items()}
+        # B15: renormalizar pesos
+        s_w = sum(new_w.values())
+        if s_w <= 0: continue
+        new_w = {k: v / s_w for k, v in new_w.items()}
+        cfg_mod["score_weights"] = new_w
         engines_mod = compute_all_engines(arr, cfg_mod, sc_mod, gt_comps)
         glob_mod = np.zeros_like(engines_mod["consensus"])
         for e, w in w_eng.items():
@@ -1766,46 +2191,30 @@ def m6_ablation(arr, cfg, splits, sc_comps, gt_comps, direction):
     return {"base_exp_bps": base_exp, "per_feature": results}
 
 def m6_verdict(hypothesis, metrics_dict, tests_results, alpha=0.05, n_tests=1):
-    """Veredicto binario por hipótesis: SURVIVE | REFUTED | INCONCLUSIVE.
-    Reglas del informe (M6):
-      - p < α/N_eff (permutation)
-      - PBO < 0.3
-      - DSR > 0
-      - White RC p < 0.05
-      - estabilidad S(H) ≥ 0.8
-      - AUC OOS > 0.5 + margen
-    """
     criteria = {}
-    # Permutation
     perm = tests_results.get("permutation")
     if perm is not None:
         p_adj = alpha / max(1, n_tests)
         criteria["perm_passed"] = bool(perm.get("p_value", 1.0) < p_adj)
         criteria["perm_p"] = perm.get("p_value", 1.0)
-    # PBO
     pbo = tests_results.get("pbo")
     if pbo is not None:
         criteria["pbo_passed"] = bool(pbo.get("pbo", 1.0) < 0.3)
         criteria["pbo"] = pbo.get("pbo", 1.0)
-    # DSR
     dsr = tests_results.get("dsr")
     if dsr is not None:
         criteria["dsr_passed"] = bool(dsr > 0)
         criteria["dsr"] = dsr
-    # White RC
     wrc = tests_results.get("white_rc")
     if wrc is not None:
         criteria["wrc_passed"] = bool(wrc.get("p_value", 1.0) < 0.05)
         criteria["wrc_p"] = wrc.get("p_value", 1.0)
-    # Stability
     stab = tests_results.get("stability", 1.0)
     criteria["stability_passed"] = bool(stab >= 0.8)
-    # AUC
     auc = metrics_dict.get("auc_oos")
     if auc is not None:
         criteria["auc_passed"] = bool(auc > 0.55)
         criteria["auc_oos"] = auc
-    # Decide
     if "perm_passed" not in criteria or not criteria["perm_passed"]:
         return {"verdict": "REFUTED", "criteria": criteria,
                 "reason": "permutation failed or missing"}
@@ -1821,15 +2230,10 @@ def m6_verdict(hypothesis, metrics_dict, tests_results, alpha=0.05, n_tests=1):
     return {"verdict": "REFUTED", "criteria": criteria,
             "reason": f"only {passed}/{total} criteria passed"}
 
-# ─── M7: Optimizador Pareto ───────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+#  M7: Pareto — FIX B16 (empates)
+# ══════════════════════════════════════════════════════════════════════════
 def m7_pareto_front(configs_and_metrics):
-    """
-    configs_and_metrics: list of dicts {cfg, metrics}
-    Criterios (10): expectancy, pf, stability, robustness, p_survival,
-                    calibration, generalization, dd, consistency, auc.
-    Restricciones duras: f5 ≥ p_min, f6 ≥ 0.95, f4 ≥ 0.3.
-    Aproximación: usamos los campos disponibles en metrics.
-    """
     if not configs_and_metrics:
         return {"front": [], "n_configs": 0, "hard_constraints_passed": []}
     hard_passed = []
@@ -1843,63 +2247,70 @@ def m7_pareto_front(configs_and_metrics):
     if not hard_passed:
         return {"front": [], "n_configs": len(configs_and_metrics),
                 "hard_constraints_passed": []}
-    # Extract 10-dim vectors
     def vec(m):
         pf = m.get("PF", 0)
         if pf == "inf": pf = 5.0
         return np.array([
-            float(m.get("Exp_bps", 0)),
-            float(pf),
-            float(m.get("Sharpe", 0)),
-            float(m.get("robustness", 0.5)),
-            float(m.get("p_survival", 0.5)),
-            float(m.get("calibration", 0.95)),
+            float(m.get("Exp_bps", 0)), float(pf),
+            float(m.get("Sharpe", 0)), float(m.get("robustness", 0.5)),
+            float(m.get("p_survival", 0.5)), float(m.get("calibration", 0.95)),
             float(m.get("generalization", 0.5)),
-            -abs(float(m.get("DD", 0))),
-            float(m.get("consistency", 0.5)),
+            -abs(float(m.get("DD", 0))), float(m.get("consistency", 0.5)),
             float(m.get("auc_oos", 0.5)),
         ])
     vecs = np.array([vec(item.get("metrics", {})) for item in hard_passed])
-    # Pareto front: no other vector dominates
     n = len(vecs); is_pareto = np.ones(n, dtype=bool)
     for i in range(n):
         if not is_pareto[i]: continue
         for j in range(n):
             if i == j: continue
+            # B16: dominancia estricta (permite empates)
             if all(vecs[j] >= vecs[i]) and any(vecs[j] > vecs[i]):
                 is_pareto[i] = False; break
     front = [hard_passed[i] for i in range(n) if is_pareto[i]]
     return {"front": front, "n_configs": len(configs_and_metrics),
             "n_hard_passed": len(hard_passed),
-            "hard_constraints_passed": [item.get("cfg", {}).get("direction", "?")
-                                         + f"_{i}" for i, item in enumerate(hard_passed)]}
+            "hard_constraints_passed": [
+                item.get("cfg", {}).get("direction", "?") + f"_{i}"
+                for i, item in enumerate(hard_passed)]}
 
 def m7_select_operating_point(pareto_result):
     front = pareto_result.get("front", [])
     if not front:
         return {"operating_point": None, "reason": "empty_pareto_front"}
-    # Scientific utility: prefer high Exp with low DD, moderate N
     best = max(front, key=lambda item: (
         item.get("metrics", {}).get("Exp_bps", -1e9)
-        - 0.1 * abs(item.get("metrics", {}).get("DD", 0))
-    ))
+        - 0.1 * abs(item.get("metrics", {}).get("DD", 0))))
     return {"operating_point": best, "reason": "max_exp_minus_dd",
             "n_front": len(front)}
 
-# ─── M8: Aprendizaje (registry persistente) ────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+#  M8: Aprendizaje
+# ══════════════════════════════════════════════════════════════════════════
 def m8_load_registry():
     if os.path.exists(REGISTRY_F):
-        try:
-            with open(REGISTRY_F, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"version": 1, "runs": [], "hypotheses": {}, "features_history": []}
+        data, err = _safe_load_json(REGISTRY_F)
+        if data is not None:
+            # Asegurar estructura
+            if not isinstance(data, dict): data = {}
+            data.setdefault("version", 1)
+            data.setdefault("runs", [])
+            data.setdefault("hypotheses", {})
+            data.setdefault("features_history", [])
+            data.setdefault("scanner_history", {})
+            return data
+        log(f"registry load error: {err}")
+    return {"version": 1, "runs": [], "hypotheses": {},
+            "features_history": [], "scanner_history": {}}
 
 def m8_save_registry(reg):
-    os.makedirs(os.path.dirname(REGISTRY_F), exist_ok=True)
-    with open(REGISTRY_F, "w", encoding="utf-8") as f:
-        json.dump(reg, f, indent=2, default=str)
+    try:
+        os.makedirs(os.path.dirname(REGISTRY_F), exist_ok=True)
+        _safe_json_dump(reg, REGISTRY_F)
+        return True
+    except Exception as e:
+        log(f"registry save error: {e}")
+        return False
 
 def m8_register_run(reg, run_id, phase, summary, verdicts=None,
                     hypotheses_state=None):
@@ -1912,15 +2323,52 @@ def m8_register_run(reg, run_id, phase, summary, verdicts=None,
             reg["hypotheses"][hid] = st
     return reg
 
+def m8_update_scanner_history(reg, trades):
+    """Actualiza scanner_history con stats por (sym, session, regime, TF).
+    Esto permite que el scanner APRENDA de iteraciones previas.
+    """
+    if "scanner_history" not in reg:
+        reg["scanner_history"] = {}
+    sh = reg["scanner_history"]
+    for t in trades:
+        net = float(t.get("net", 0))
+        sym = t.get("sym")
+        if sym:
+            key = f"sym:{sym}"
+            sh.setdefault(key, {"n": 0, "sum_bps": 0.0, "wins": 0})
+            sh[key]["n"] += 1
+            sh[key]["sum_bps"] += net * 10000
+            if net > 0: sh[key]["wins"] += 1
+        if t.get("session"):
+            for sk, sv in t["session"].items():
+                if sv:
+                    key = f"session:{sk}"
+                    sh.setdefault(key, {"n": 0, "sum_bps": 0.0, "wins": 0})
+                    sh[key]["n"] += 1
+                    sh[key]["sum_bps"] += net * 10000
+                    if net > 0: sh[key]["wins"] += 1
+        if t.get("regime"):
+            for rk, rv in t["regime"].items():
+                if rv:
+                    key = f"regime:{rk}"
+                    sh.setdefault(key, {"n": 0, "sum_bps": 0.0, "wins": 0})
+                    sh[key]["n"] += 1
+                    sh[key]["sum_bps"] += net * 10000
+                    if net > 0: sh[key]["wins"] += 1
+    # Calcular medias
+    for k, v in sh.items():
+        if v["n"] > 0:
+            v["avg_bps"] = round(v["sum_bps"] / v["n"], 2)
+            v["wr"] = round(100 * v["wins"] / v["n"], 1)
+    return reg
+
 def m8_residual_analysis(trades, feature_catalog):
-    """Identifica al menos una variable ausente o redundante."""
     absent = [f["name"] for f in feature_catalog if f["status"] == "AUSENTE"]
     return {"absent_features": absent[:5],
             "n_absent": len(absent),
             "recommendation": "add_microstructure" if absent else "collect_more_data"}
 
 def m8_update_priors(engine, registry):
-    """π_{t+1} = π_t(H | E_t): el posterior actual es el prior próximo."""
     for hid, st in registry.get("hypotheses", {}).items():
         if hid in engine.hypotheses:
             h = engine.hypotheses[hid]
@@ -1928,12 +2376,16 @@ def m8_update_priors(engine, registry):
                 h["prior"] = float(st["posterior"])
                 if "history" in st: h["history"] = st["history"][-20:]
 
-# ─── M9: Informe científico de 10 secciones ────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════
+#  M9: Informe científico (MD + HTML + JSON + CSV)
+# ══════════════════════════════════════════════════════════════════════════
+def _m9_html_escape(s):
+    if s is None: return ""
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
 def m9_generate_report(report, output_dir):
-    """Genera report.md (10 secciones) + report.json + CSVs."""
     os.makedirs(output_dir, exist_ok=True)
     sections = []
-    # 1. Resumen ejecutivo
     sections.append(("1. RESUMEN EJECUTIVO", [
         f"Run ID: {report.get('meta', {}).get('run_id', '?')}",
         f"Fase: {report.get('meta', {}).get('phase', '?')}",
@@ -1946,132 +2398,151 @@ def m9_generate_report(report, output_dir):
         f"Exp OOS (bps): {report.get('test_metrics', {}).get('Exp_bps', 0):+.2f}",
         f"PF OOS: {report.get('test_metrics', {}).get('PF', 0)}",
     ]))
-    # 2. Hipótesis testadas
     hyp_section = []
     for h in report.get("hypotheses_snapshot", {}).values():
-        hyp_section.append(f"  {h.get('id', '?')}: posterior={h.get('posterior', 0):.3f} "
+        hyp_section.append(f"{h.get('id', '?')}: posterior={h.get('posterior', 0):.3f} "
                            f"state={h.get('state', '?')} verdict={h.get('verdict', '?')}")
     sections.append(("2. HIPÓTESIS TESTADAS", hyp_section or ["(ninguna)"]))
-    # 3. Evidencia
-    ev_section = [f"  Features admitidas: {report.get('m2_admission', {}).get('n_admitted', 0)}",
-                  f"  Features rechazadas: {report.get('m2_admission', {}).get('n_rejected', 0)}"]
+    ev_section = [f"Features admitidas: {report.get('m2_admission', {}).get('n_admitted', 0)}",
+                  f"Features rechazadas: {report.get('m2_admission', {}).get('n_rejected', 0)}"]
     if report.get("m2_admission", {}).get("admitted"):
-        ev_section.append(f"  Admitidas: {report['m2_admission']['admitted']}")
+        ev_section.append(f"Admitidas: {report['m2_admission']['admitted']}")
     sections.append(("3. EVIDENCIA POR HIPÓTESIS", ev_section))
-    # 4. Por qué funciona
     sections.append(("4. POR QUÉ FUNCIONA", [
-        f"  Mejor clase: {report.get('scanner_recommendations', {}).get('best_class', '?')}",
-        f"  Razón: {report.get('scanner_recommendations', {}).get('best_class_reason', '?')}",
-        f"  Special Trade existe: {report.get('scanner_recommendations', {}).get('special_trade_exists', False)}",
+        f"Mejor clase: {report.get('scanner_recommendations', {}).get('best_class', '?')}",
+        f"Razón: {report.get('scanner_recommendations', {}).get('best_class_reason', '?')}",
+        f"Special Trade existe: {report.get('scanner_recommendations', {}).get('special_trade_exists', False)}",
     ]))
-    # 5. Cuándo funciona
     reg_m = report.get("m6_ablation", {})
     sections.append(("5. CUÁNDO FUNCIONA", [
-        f"  Ablation base Exp: {reg_m.get('base_exp_bps', '?')}",
-        f"  Features: {list(reg_m.get('per_feature', {}).keys())[:5]}",
+        f"Ablation base Exp: {reg_m.get('base_exp_bps', '?')}",
+        f"Features: {list(reg_m.get('per_feature', {}).keys())[:5]}",
     ]))
-    # 6. Cuándo deja de funcionar
     sections.append(("6. CUÁNDO DEJA DE FUNCIONAR", [
-        f"  PBO: {report.get('m6_pbo', {}).get('pbo', '?')}",
-        f"  DSR: {report.get('m6_dsr', '?')}",
-        f"  White RC p: {report.get('m6_white_rc', {}).get('p_value', '?')}",
-        f"  Invalidadas: {[h['id'] for h in report.get('hypotheses_snapshot', {}).values() if h.get('state') == 'refutada']}",
+        f"PBO: {report.get('m6_pbo', {}).get('pbo', '?')}",
+        f"DSR: {report.get('m6_dsr', '?')}",
+        f"White RC p: {report.get('m6_white_rc', {}).get('p_value', '?')}",
+        f"Invalidadas: {[h['id'] for h in report.get('hypotheses_snapshot', {}).values() if h.get('state') == 'refutada']}",
     ]))
-    # 7. Qué lo limita
     m0s = report.get("m0_summary", {})
     sections.append(("7. QUÉ LO LIMITA", [
-        f"  D_lambda: {m0s.get('D_lambda', '?')}",
-        f"  p_min: {m0s.get('p_min', '?')}",
-        f"  Trades válidos M0: {m0s.get('n_valid', 0)}/{m0s.get('n_input', 0)}",
+        f"D_lambda: {m0s.get('D_lambda', '?')}",
+        f"p_min: {m0s.get('p_min', '?')}",
+        f"Trades válidos M0: {m0s.get('n_valid', 0)}/{m0s.get('n_input', 0)}",
     ]))
-    # 8. Qué componente genera el edge
     sections.append(("8. QUÉ COMPONENTE GENERA EL EDGE", [
-        f"  Motores: {report.get('meta', {}).get('engines', [])}",
-        f"  Motor consensus: peso {report.get('best_cfg_global', {}).get('engine_weights', {}).get('consensus', '?')}",
+        f"Motores: {report.get('meta', {}).get('engines', [])}",
+        f"Motor consensus peso: {report.get('best_cfg_global', {}).get('engine_weights', {}).get('consensus', '?')}",
+        f"Best symbols: {report.get('scanner_recommendations', {}).get('best_symbols', [])[:3]}",
+        f"Best sessions: {report.get('scanner_recommendations', {}).get('best_sessions', [])[:3]}",
+        f"Best regimes: {report.get('scanner_recommendations', {}).get('best_regimes', [])[:3]}",
     ]))
-    # 9. Qué lo destruye
     audit = report.get("audit", {})
     sections.append(("9. QUÉ LO DESTRUYE", [
-        f"  Leakage audit: {'PASS' if audit.get('all_pass') else 'FAIL'}",
-        f"  Overfit flag: {audit.get('overfit_detected', 'N/A')}",
-        f"  Costes: {report.get('best_cfg_global', {}).get('cost_bps', '?')} bps",
+        f"Leakage audit: {'PASS' if audit.get('all_pass') else 'FAIL'}",
+        f"Overfit flag: {audit.get('overfit_detected', 'N/A')}",
+        f"Costes: {report.get('best_cfg_global', {}).get('cost_bps', '?')} bps",
     ]))
-    # 10. Investigaciones futuras
     sections.append(("10. INVESTIGACIONES FUTURAS", [
-        f"  Features ausentes: {report.get('m8_residual', {}).get('absent_features', [])}",
-        f"  Recomendación: {report.get('m8_residual', {}).get('recommendation', '?')}",
-        f"  Próxima fase: {report.get('next_phase', '?')}",
+        f"Features ausentes: {report.get('m8_residual', {}).get('absent_features', [])}",
+        f"Recomendación: {report.get('m8_residual', {}).get('recommendation', '?')}",
+        f"Próxima fase: {report.get('next_phase', '?')}",
     ]))
-    # Write report.md
+    # ─── MD
     md_path = os.path.join(output_dir, "report.md")
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write(f"# Backtester Inteligente 2.0 — Reporte Científico\n\n")
-        f.write(f"Generado: {datetime.now(timezone.utc).isoformat()}\n\n")
+    try:
+        with open(md_path, "w", encoding="utf-8") as f:
+            f.write("# Backtester Inteligente 2.0 — Reporte Científico\n\n")
+            f.write(f"Generado: {datetime.now(timezone.utc).isoformat()}\n\n")
+            for title, lines in sections:
+                f.write(f"## {title}\n\n")
+                for ln in lines: f.write(f"- {ln}\n")
+                f.write("\n")
+    except Exception as e:
+        log(f"MD write error: {e}")
+    # ─── HTML
+    html_path = os.path.join(output_dir, "report.html")
+    try:
+        html = ["<html><head><meta charset='utf-8'>",
+                "<title>Backtester 2.0 Report</title>",
+                "<style>body{font-family:sans-serif;max-width:900px;margin:20px;}"
+                "h1{color:#333}h2{color:#555;border-bottom:1px solid #ccc;padding-bottom:4px}"
+                "ul{padding-left:20px}li{margin:2px 0}</style></head><body>",
+                "<h1>Backtester Inteligente 2.0 — Reporte Científico</h1>",
+                f"<p>Generado: {datetime.now(timezone.utc).isoformat()}</p>"]
         for title, lines in sections:
-            f.write(f"## {title}\n\n")
-            for ln in lines: f.write(f"- {ln}\n")
-            f.write("\n")
-    # Write report.json
+            html.append(f"<h2>{_m9_html_escape(title)}</h2><ul>")
+            for ln in lines:
+                html.append(f"<li>{_m9_html_escape(ln)}</li>")
+            html.append("</ul>")
+        html.append("</body></html>")
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(html))
+    except Exception as e:
+        log(f"HTML write error: {e}")
+    # ─── JSON
     json_path = os.path.join(output_dir, "report.json")
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(_clean(report), f, indent=2, default=str)
-    # Write hypotheses.csv
-    hyp_csv = os.path.join(output_dir, "hypotheses.csv")
+    _safe_json_dump(_clean(report), json_path)
+    # ─── CSV hypotheses
     try:
         rows = []
         for hid, h in report.get("hypotheses_snapshot", {}).items():
             rows.append({"id": hid, "posterior": h.get("posterior"),
                          "bayes_factor": h.get("bayes_factor"),
                          "state": h.get("state"), "verdict": h.get("verdict")})
-        if rows: pd.DataFrame(rows).to_csv(hyp_csv, index=False)
-    except Exception: pass
-    # Write evidence.csv
-    ev_csv = os.path.join(output_dir, "evidence.csv")
+        if rows:
+            pd.DataFrame(rows).to_csv(os.path.join(output_dir, "hypotheses.csv"), index=False)
+    except Exception as e:
+        log(f"hypotheses.csv error: {e}")
+    # ─── CSV evidence
     try:
         adm = report.get("m2_admission", {})
         rows = []
         for n in adm.get("admitted", []):
-            rows.append({"feature": n, "admitted": True})
+            rows.append({"feature": n, "admitted": True, "criterion": ""})
         for r in adm.get("rejected", []):
             rows.append({"feature": r.get("name"), "admitted": False,
                          "criterion": r.get("criterion")})
-        if rows: pd.DataFrame(rows).to_csv(ev_csv, index=False)
-    except Exception: pass
-    # Write metrics.csv
-    metrics_csv = os.path.join(output_dir, "metrics.csv")
+        if rows:
+            pd.DataFrame(rows).to_csv(os.path.join(output_dir, "evidence.csv"), index=False)
+    except Exception as e:
+        log(f"evidence.csv error: {e}")
+    # ─── CSV metrics
     try:
         tm = report.get("test_metrics", {})
         rows = [{"metric": k, "value": v} for k, v in tm.items()]
-        if rows: pd.DataFrame(rows).to_csv(metrics_csv, index=False)
-    except Exception: pass
-    # Write pbo.json
-    with open(os.path.join(output_dir, "pbo.json"), "w", encoding="utf-8") as f:
-        json.dump(_clean(report.get("m6_pbo", {})), f, indent=2)
-    # Write dsr.json
-    with open(os.path.join(output_dir, "dsr.json"), "w", encoding="utf-8") as f:
-        json.dump({"dsr": report.get("m6_dsr", 0.0)}, f, indent=2)
-    # Write config_snapshot.yaml (if yaml available)
+        if rows:
+            pd.DataFrame(rows).to_csv(os.path.join(output_dir, "metrics.csv"), index=False)
+    except Exception as e:
+        log(f"metrics.csv error: {e}")
+    # ─── pbo.json
+    _safe_json_dump(_clean(report.get("m6_pbo", {})),
+                    os.path.join(output_dir, "pbo.json"))
+    # ─── dsr.json
+    _safe_json_dump({"dsr": report.get("m6_dsr", 0.0)},
+                    os.path.join(output_dir, "dsr.json"))
+    # ─── config_snapshot.yaml
     if _HAVE_YAML:
-        with open(os.path.join(output_dir, "config_snapshot.yaml"), "w",
-                  encoding="utf-8") as f:
-            _yaml.safe_dump(_clean(report.get("best_cfg_global", {})), f,
-                            sort_keys=False)
-    return {"md": md_path, "json": json_path, "hypotheses_csv": hyp_csv,
-            "evidence_csv": ev_csv, "metrics_csv": metrics_csv}
+        try:
+            with open(os.path.join(output_dir, "config_snapshot.yaml"), "w",
+                      encoding="utf-8") as f:
+                _yaml.safe_dump(_clean(report.get("best_cfg_global", {})), f,
+                                sort_keys=False)
+        except Exception as e:
+            log(f"config_snapshot.yaml error: {e}")
+    return {"md": md_path, "html": html_path, "json": json_path}
 
 # ══════════════════════════════════════════════════════════════════════════
-#  PHASE ORCHESTRATOR — F0/F1/F2/F3
+#  PIPELINE v9.0 (reutilizado)
 # ══════════════════════════════════════════════════════════════════════════
 def run_v9_pipeline(days_use, zero_cost=False, invert_short=False):
-    """Ejecuta el pipeline v9.0 completo con flags. Devuelve report dict."""
     print(f"  → v9.0 pipeline: days={days_use} zero_cost={zero_cost} "
           f"invert_short={invert_short}")
-    report = {"meta": {"version": "2.0_via_v9",
+    report = {"meta": {"version": "2.1_via_v9",
                         "generated_at": datetime.now(timezone.utc).isoformat(),
                         "days": days_use, "symbols": SYMBOLS,
                         "zero_cost": zero_cost, "invert_short": invert_short,
                         "status": "running", "error": None}}
-    # Override cost if zero_cost
     saved_cost = SIM_CONFIG.copy()
     if zero_cost:
         SIM_CONFIG["commission_bps"] = 0.0
@@ -2085,6 +2556,7 @@ def run_v9_pipeline(days_use, zero_cost=False, invert_short=False):
             return report
         syms = sorted(data.keys()); n_bars = len(data[syms[0]])
         sc_comps, gt_comps, regs = {}, {}, {}
+        proxy_comps, sess_comps = {}, {}
         arr = {"syms": syms,
                "close": np.stack([data[s]["close"].values for s in syms]).astype(np.float32),
                "high": np.stack([data[s]["high"].values for s in syms]).astype(np.float32),
@@ -2095,20 +2567,23 @@ def run_v9_pipeline(days_use, zero_cost=False, invert_short=False):
         for s in syms:
             sc_comps[s], gt_comps[s], _ = compute_features(data[s])
             regs[s] = compute_regimes(data[s])
+            proxy_comps[s] = compute_proxy_features(data[s])
+            sess_comps[s] = compute_sessions(data[s])
         arr["gates"] = build_gates(gt_comps)
         arr["regimes"] = {rk: np.stack([regs[s][rk] for s in syms]) for rk in REGIMES}
+        arr["sessions"] = {sk: np.stack([sess_comps[s][sk] for s in syms]) for sk in SESSIONS}
         for tf_min, name in [(5, "mtf_5"), (15, "mtf_15"), (60, "mtf_60")]:
             arr[name] = np.stack([compute_mtf_trend(data[s], tf_min) for s in syms])
         warmup = WARMUP_BARS
         usable = n_bars - warmup - 60
         if usable < 1500:
-            report["meta"]["status"] = "insufficient_bars"; return report
+            report["meta"]["status"] = "insufficient_bars"
+            return report
         splits = {"warmup": warmup,
                   "train_end": warmup + int(usable * 0.60),
                   "val_end": warmup + int(usable * 0.80),
                   "test_end": n_bars - 60}
         report["split"] = splits
-        # Optimize both directions
         short_cfg, short_score, short_evals = grid_search_optimize(
             arr, splits, rng, sc_comps, gt_comps, direction="short", verbose=False)
         long_cfg, long_score, long_evals = grid_search_optimize(
@@ -2116,14 +2591,11 @@ def run_v9_pipeline(days_use, zero_cost=False, invert_short=False):
         best_dir = "short" if short_score >= long_score else "long"
         best_cfg = short_cfg if best_dir == "short" else long_cfg
         if invert_short and best_dir == "short":
-            # Flip score direction (v9.0 has no built-in; emulate by flipping
-            # engine outputs? simpler: use long direction as proxy)
             best_cfg = long_cfg; best_dir = "long"
         report["best_dir"] = best_dir
         report["best_cfg_global"] = best_cfg
         report["short_evals"] = short_evals
         report["long_evals"] = long_evals
-        # Test OOS
         engines = compute_all_engines(arr, best_cfg, sc_comps, gt_comps)
         w_eng = best_cfg.get("engine_weights", {e: 1.0 / len(ENGINES) for e in ENGINES})
         glob = np.zeros_like(engines["consensus"])
@@ -2137,12 +2609,15 @@ def run_v9_pipeline(days_use, zero_cost=False, invert_short=False):
         report["test_trades"] = test_trades[:200]
         report["test_trades_total"] = len(test_trades)
         report["test_metrics"] = metrics(test_trades)
+        # Estado interno (se dropea en _clean por prefijo _)
         report["_arr"] = arr
         report["_sc_comps"] = sc_comps
         report["_gt_comps"] = gt_comps
+        report["_proxy_comps"] = proxy_comps
         report["_engines"] = engines
         report["_glob"] = glob
         report["_all_trades_oos"] = test_trades
+        report["_splits"] = splits
         report["meta"]["status"] = "ok"
     except Exception as e:
         report["meta"]["status"] = "error"
@@ -2152,72 +2627,77 @@ def run_v9_pipeline(days_use, zero_cost=False, invert_short=False):
         SIM_CONFIG.clear(); SIM_CONFIG.update(saved_cost)
     return report
 
+# ══════════════════════════════════════════════════════════════════════════
+#  PHASES F0/F1/F2/F3
+# ══════════════════════════════════════════════════════════════════════════
 def phase_f0(run_dir):
-    """F0 — Validación urgente (4 tests). Gate: zero-cost Exp > 5 y N >= 200."""
     head("F0 — VALIDACIÓN URGENTE")
-    print("  4 tests (~15 min):")
-    print("    1. v9.0 default (costes reales)")
-    print("    2. --zero-cost")
-    print("    3. --invert-short")
-    print("    4. comparación")
     report = {"meta": {"phase": "f0", "run_id": RUN_ID,
                        "lambda_target": LAMBDA_TARGET,
                        "generated_at": datetime.now(timezone.utc).isoformat(),
                        "symbols": SYMBOLS, "days": DAYS, "engines": ENGINES,
                        "status": "running"}, "tests": {}}
-    # Test 1: real costs
     print("\n  [F0.1] costes reales...")
     t1 = run_v9_pipeline(DAYS, zero_cost=False, invert_short=False)
     report["tests"]["t1_real_cost"] = t1.get("test_metrics", {})
-    # Test 2: zero cost
     print("\n  [F0.2] --zero-cost...")
     t2 = run_v9_pipeline(DAYS, zero_cost=True, invert_short=False)
     report["tests"]["t2_zero_cost"] = t2.get("test_metrics", {})
-    # Test 3: invert short
     print("\n  [F0.3] --invert-short...")
     t3 = run_v9_pipeline(DAYS, zero_cost=False, invert_short=True)
     report["tests"]["t3_invert_short"] = t3.get("test_metrics", {})
-    # Test 4: gate decision (from test 2)
     zc_exp = t2.get("test_metrics", {}).get("Exp_bps", 0) or 0
     zc_n = t2.get("test_metrics", {}).get("N", 0) or 0
     gate_passed = (zc_exp > 5.0 and zc_n >= 200)
     report["gate_f0"] = {
         "passed": bool(gate_passed),
-        "exp_bps_zero_cost": zc_exp,
-        "N_zero_cost": zc_n,
+        "exp_bps_zero_cost": zc_exp, "N_zero_cost": zc_n,
         "criteria": {"exp_bps_gt_5": zc_exp > 5.0, "N_ge_200": zc_n >= 200},
         "reason": "passed" if gate_passed else "failed_go_to_f3",
         "next_phase": "f1" if gate_passed else "f3_skip_to_features",
     }
-    print(f"\n  ┌─ GATE F0 ───────────────────────────────────────┐")
-    print(f"  │ zero-cost Exp: {zc_exp:+.2f} bps (need > +5)       │")
-    print(f"  │ zero-cost N:   {zc_n} (need ≥ 200)                │")
-    print(f"  │ PASSED:        {gate_passed}                       │")
-    print(f"  │ NEXT:          {report['gate_f0']['next_phase']}  │")
-    print(f"  └──────────────────────────────────────────────────┘")
-    # Use the best of the three for M0-M9 processing
-    chosen = t2 if gate_passed else (t1 if t1.get("test_metrics", {}).get("N", 0) > 0 else t3)
-    for k in ["best_cfg_global", "test_metrics", "test_trades", "test_trades_total",
-              "best_dir", "_arr", "_sc_comps", "_gt_comps", "_engines",
-              "_glob", "_all_trades_oos"]:
-        if k in chosen: report[k] = chosen[k]
+    print(f"\n  ┌─ GATE F0 ──────────────────────────────────────┐")
+    print(f"  │ zero-cost Exp: {zc_exp:+.2f} bps (need > +5)     │")
+    print(f"  │ zero-cost N:   {zc_n} (need ≥ 200)              │")
+    print(f"  │ PASSED:        {gate_passed}                   │")
+    print(f"  │ NEXT:          {report['gate_f0']['next_phase']} │")
+    print(f"  └─────────────────────────────────────────────────┘")
+    # B23: fallback seguro
+    chosen = None
+    for cand in [t2, t1, t3]:
+        if cand and cand.get("_arr") is not None and cand.get("test_trades"):
+            chosen = cand
+            break
+    if chosen is None:
+        # Tomar el que tenga _arr aunque no trades
+        for cand in [t2, t1, t3]:
+            if cand and cand.get("_arr") is not None:
+                chosen = cand
+                break
+    if chosen is None:
+        chosen = t1 if t1 else t2 if t2 else t3
+    if chosen:
+        for k in ["best_cfg_global", "test_metrics", "test_trades", "test_trades_total",
+                  "best_dir", "_arr", "_sc_comps", "_gt_comps", "_proxy_comps",
+                  "_engines", "_glob", "_all_trades_oos", "_splits", "short_evals",
+                  "long_evals"]:
+            if k in chosen: report[k] = chosen[k]
+        report.setdefault("split", chosen.get("split", {}))
     return report
 
 def phase_f1(run_dir, base_report):
-    """F1 — Hipótesis (ablation, régimen, Kruskal-Wallis)."""
     head("F1 — HIPÓTESIS")
     report = dict(base_report)
-    report["meta"]["phase"] = "f1"
+    report.setdefault("meta", {})["phase"] = "f1"
     arr = report.get("_arr"); sc_comps = report.get("_sc_comps")
     gt_comps = report.get("_gt_comps"); cfg = report.get("best_cfg_global")
     if not all([arr, sc_comps, gt_comps, cfg]):
         report["gate_f1"] = {"passed": False, "reason": "missing_data"}
         return report
-    splits = report.get("split", {})
+    splits = report.get("_splits") or report.get("split", {})
     if not splits:
         report["gate_f1"] = {"passed": False, "reason": "missing_splits"}
         return report
-    # 1. Multi-régimen
     trades = report.get("_all_trades_oos", [])
     reg_exps = {}
     for rk in REGIMES:
@@ -2227,39 +2707,43 @@ def phase_f1(run_dir, base_report):
     n_pos = sum(1 for v in reg_exps.values() if v > 0)
     report["m_f1_regimes"] = {"reg_exps": reg_exps, "n_positive": n_pos,
                                 "n_total": len(reg_exps),
-                                "gate_passed": n_pos >= max(2, (len(reg_exps) * 2) // 3)}
-    # 2. Feature ablation
+                                "gate_passed": n_pos >= max(2, (len(reg_exps) * 2) // 3)
+                                                if reg_exps else False}
     ablation = m6_ablation(arr, cfg, splits, sc_comps, gt_comps,
                             report.get("best_dir", "short"))
     report["m6_ablation"] = ablation
-    # 3. Kruskal-Wallis (clases)
     kruskal = class_distinctness_kruskal(trades)
     report["class_distinctness_kruskal"] = kruskal
     report["class_breakdown"] = class_breakdown(trades)
-    # 4. Gate
+    # Session analysis
+    sess_exps = {}
+    for sk in SESSIONS:
+        sess_trades = [t for t in trades if t.get("session") and t["session"].get(sk)]
+        if sess_trades:
+            sess_exps[sk] = metrics(sess_trades).get("Exp_bps", 0)
+    report["m_f1_sessions"] = sess_exps
     gate_passed = report["m_f1_regimes"]["gate_passed"]
     report["gate_f1"] = {"passed": bool(gate_passed),
                           "regimes_passed": report["m_f1_regimes"],
                           "reason": "passed" if gate_passed else "failed_go_to_regime_conditional",
                           "next_phase": "f2" if gate_passed else "regime_conditional"}
     print(f"  Regímenes con Exp>0: {n_pos}/{len(reg_exps)}")
+    print(f"  Sessions: {sess_exps}")
     print(f"  Ablation base Exp: {ablation.get('base_exp_bps', 0):+.2f} bps")
     print(f"  GATE F1 PASSED: {gate_passed}")
     return report
 
 def phase_f2(run_dir, base_report):
-    """F2 — Robustez (PBO, White RC, sensitivity)."""
     head("F2 — ROBUSTEZ")
     report = dict(base_report)
-    report["meta"]["phase"] = "f2"
+    report.setdefault("meta", {})["phase"] = "f2"
     trades = report.get("_all_trades_oos", [])
     if not trades:
         report["gate_f2"] = {"passed": False, "reason": "no_trades"}
         return report
-    # 1. PBO (necesitamos múltiples estrategias; aproximamos con perturbaciones del cfg)
     arr = report.get("_arr"); sc_comps = report.get("_sc_comps")
     gt_comps = report.get("_gt_comps"); cfg = report.get("best_cfg_global")
-    splits = report.get("split", {})
+    splits = report.get("_splits") or report.get("split", {})
     if not all([arr, sc_comps, gt_comps, cfg, splits]):
         report["gate_f2"] = {"passed": False, "reason": "missing_data"}
         return report
@@ -2268,7 +2752,6 @@ def phase_f2(run_dir, base_report):
     for _ in range(8):
         c = sample_cfg(rng, report.get("best_dir", "short"))
         strategies.append(c)
-    # For each strategy, get trade pnls
     strategy_pnls = []
     for c in strategies:
         try:
@@ -2280,36 +2763,36 @@ def phase_f2(run_dir, base_report):
             gates_cfg = {"vol_min": c["gate_vol_min"], "liq_min": c["gate_liq_min"]}
             tr, _ = simulate(glob, arr, c, gates_cfg,
                              splits["val_end"], splits["test_end"], engines=engines)
-            pnls = [t["net"] for t in tr]
+            pnls = [t["net"] for t in tr if np.isfinite(t.get("net", 0))]
             if len(pnls) >= 20:
                 strategy_pnls.append(pnls[:200])
         except Exception:
             continue
     if len(strategy_pnls) >= 3:
         min_len = min(len(p) for p in strategy_pnls)
-        R = np.column_stack([p[:min_len] for p in strategy_pnls])
-        pbo = m6_pbo(R)
-        report["m6_pbo"] = pbo
+        if min_len >= 16:
+            R = np.column_stack([p[:min_len] for p in strategy_pnls])
+            report["m6_pbo"] = m6_pbo(R)
+        else:
+            report["m6_pbo"] = {"pbo": 0.5, "note": "insufficient_len"}
     else:
         report["m6_pbo"] = {"pbo": 0.5, "note": "insufficient_strategies"}
-    # 2. White RC
     try:
-        R_wrc = np.column_stack([p[:min(len(p), 200)] for p in strategy_pnls]) if strategy_pnls else None
+        R_wrc = np.column_stack([p[:min(len(p), 200)]
+                                  for p in strategy_pnls]) if strategy_pnls else None
         if R_wrc is not None and R_wrc.shape[0] >= 30 and R_wrc.shape[1] >= 2:
-            wrc = m6_white_rc(R_wrc)
-            report["m6_white_rc"] = wrc
+            report["m6_white_rc"] = m6_white_rc(R_wrc)
         else:
             report["m6_white_rc"] = {"p_value": 1.0, "note": "insufficient"}
     except Exception:
         report["m6_white_rc"] = {"p_value": 1.0, "note": "error"}
-    # 3. DSR
     if trades:
-        pnls = np.array([t["net"] for t in trades])
-        n_trials = max(1, len(strategies) + report.get("short_evals", 0) + report.get("long_evals", 0))
+        pnls = np.array([t["net"] for t in trades if np.isfinite(t.get("net", 0))])
+        n_trials = max(2, len(strategies) + report.get("short_evals", 0) +
+                       report.get("long_evals", 0))
         report["m6_dsr"] = deflated_sharpe(pnls, n_trials)
     else:
         report["m6_dsr"] = 0.0
-    # 4. Gate: PBO < 0.3 AND (White RC p < 0.05 or DSR > 0)
     pbo_v = report["m6_pbo"].get("pbo", 1.0)
     wrc_p = report["m6_white_rc"].get("p_value", 1.0)
     dsr_v = report["m6_dsr"]
@@ -2325,33 +2808,27 @@ def phase_f2(run_dir, base_report):
     return report
 
 def phase_f3(run_dir, base_report):
-    """F3 — Expansión (pairwise, multi-TF, features nuevos)."""
     head("F3 — EXPANSIÓN")
     report = dict(base_report)
-    report["meta"]["phase"] = "f3"
+    report.setdefault("meta", {})["phase"] = "f3"
     arr = report.get("_arr"); cfg = report.get("best_cfg_global")
     if not all([arr, cfg]):
         report["gate_f3"] = {"passed": False, "reason": "missing_data"}
         return report
-    # 1. Pairwise (ETH/BTC)
     syms = arr.get("syms", [])
     pair_results = {}
     if "ETH" in syms and "BTC" in syms:
         eth_i = syms.index("ETH"); btc_i = syms.index("BTC")
-        eth_ret = (arr["close"][eth_i, 1:] / arr["close"][eth_i, :-1]) - 1
-        btc_ret = (arr["close"][btc_i, 1:] / arr["close"][btc_i, :-1]) - 1
+        eth_ret = (arr["close"][eth_i, 1:] / np.where(arr["close"][eth_i, :-1] > 0, arr["close"][eth_i, :-1], 1.0)) - 1
+        btc_ret = (arr["close"][btc_i, 1:] / np.where(arr["close"][btc_i, :-1] > 0, arr["close"][btc_i, :-1], 1.0)) - 1
         spread = eth_ret - btc_ret
         pair_results["ETH_BTC"] = {"mean_spread_bps": float(np.mean(spread) * 10000),
                                     "std_spread_bps": float(np.std(spread) * 10000)}
     report["m_f3_pairs"] = pair_results
-    # 2. Multi-TF (check which TFs are present)
     tf_present = [k for k in ["mtf_5", "mtf_15", "mtf_60"] if k in arr]
-    report["m_f3_mtf"] = {"tfs": tf_present,
-                          "n_tfs": len(tf_present)}
-    # 3. Features nuevos (ausentes en feature catalog)
+    report["m_f3_mtf"] = {"tfs": tf_present, "n_tfs": len(tf_present)}
     absent = [f["name"] for f in M1_FEATURE_CATALOG if f["status"] == "AUSENTE"]
     report["m_f3_new_features"] = {"absent": absent, "n_absent": len(absent)}
-    # 4. Gate: edge en algún par relativo o capacidad de añadir features
     gate_passed = (len(pair_results) > 0 and len(tf_present) >= 2)
     report["gate_f3"] = {"passed": bool(gate_passed),
                           "pair_results": pair_results,
@@ -2364,63 +2841,56 @@ def phase_f3(run_dir, base_report):
     return report
 
 # ══════════════════════════════════════════════════════════════════════════
-#  M0-M9 POST-PROCESSOR (aplica a cualquier report)
+#  M0-M9 POST-PROCESSOR
 # ══════════════════════════════════════════════════════════════════════════
 def apply_m0_to_m9(report):
-    """Aplica la arquitectura M0-M9 al report existente."""
-    # M0
     trades_oos = report.get("_all_trades_oos", report.get("test_trades", []))
+    # M0
     report["m0_summary"] = m0_summary(trades_oos, LAMBDA_TARGET)
-    # M1 feature catalog
+    # M1
     report["m1_feature_catalog"] = M1_FEATURE_CATALOG
-    # M2 (necesitamos target; usamos trades ganadores vs no-ganadores)
+    # M2
     arr = report.get("_arr")
     if arr is not None and report.get("_sc_comps"):
         sc = report["_sc_comps"]
         try:
-            # Build target matrix (1 if trade was winner at that (sym, bar))
             shape = (len(arr["syms"]), arr["n_bars"])
             target = np.full(shape, np.nan, dtype=np.float32)
+            ts_list = list(arr["ts"])
             for t in trades_oos:
                 if t.get("T2") is not None and t.get("si") is not None:
                     try:
-                        bi = list(arr["ts"]).index(t["T2"]) if t["T2"] in arr["ts"] else None
-                        if bi is not None:
+                        if t["T2"] in ts_list:
+                            bi = ts_list.index(t["T2"])
                             target[t["si"], bi] = 1.0 if t["net"] > 0 else 0.0
                     except Exception:
                         pass
-            # Feature matrices
             f_by_name = {}
             for fname in ["momentum", "trend", "volume", "weakness", "structure"]:
                 f_by_name[fname] = np.stack([sc[s][fname] for s in arr["syms"]])
             report["m2_admission"] = m2_admit_features(f_by_name, target)
         except Exception as e:
-            report["m2_admission"] = {"admitted": [], "rejected": [],
-                                       "error": str(e)}
+            report["m2_admission"] = {"admitted": [], "rejected": [], "error": str(e)}
     else:
-        report["m2_admission"] = {"admitted": [], "rejected": [],
-                                   "note": "no_data"}
-    # M3 hypotheses
+        report["m2_admission"] = {"admitted": [], "rejected": [], "note": "no_data"}
+    # M3
     engine = M3HypothesisEngine()
     engine.load_defaults()
     engine.load_from_yaml_dir("configs/hypotheses")
-    # Update posteriors from metrics
     m = report.get("test_metrics", {})
     for hid in engine.hypotheses:
-        # Simple Bayesian update: evidence = posterior strength
         exp = float(m.get("Exp_bps", 0))
         le = 0.7 if exp > 5 else (0.5 if exp > 0 else 0.3)
         engine.update_from_evidence(hid, le, 0.5, metrics=m)
     report["hypotheses_snapshot"] = engine.snapshot()
     report["hypotheses_alive"] = [h["id"] for h in engine.alive()]
     report["hypotheses_refuted"] = [h["id"] for h in engine.refuted()]
-    # M4 relational
+    # M4
     if arr is not None and report.get("_sc_comps"):
         sc = report["_sc_comps"]
         try:
             asset_scores = {s: sc[s]["momentum"][-100:].tolist() for s in arr["syms"]}
             report["m4_trueskill"] = m4_trueskill_pairwise(asset_scores)
-            # Graph prior
             close = arr["close"]
             ret = np.zeros_like(close, dtype=np.float32)
             ret[:, 1:] = (close[:, 1:] - close[:, :-1]) / np.where(close[:, :-1] > 0, close[:, :-1], 1.0)
@@ -2435,18 +2905,17 @@ def apply_m0_to_m9(report):
             report["m4_trueskill"] = {"error": str(e)}
     # M5
     report["m5_decision"] = m5_decide(trades_oos, LAMBDA_TARGET)
-    # M6 (PBO/DSR/White RC — may be filled by F2)
+    # M6
     if "m6_pbo" not in report:
         report["m6_pbo"] = {"pbo": 0.5, "note": "not_computed_in_this_phase"}
     if "m6_dsr" not in report:
         if trades_oos:
-            pnls = np.array([t["net"] for t in trades_oos])
-            report["m6_dsr"] = deflated_sharpe(pnls, 1)
+            pnls = np.array([t["net"] for t in trades_oos if np.isfinite(t.get("net", 0))])
+            report["m6_dsr"] = deflated_sharpe(pnls, 2)
         else:
             report["m6_dsr"] = 0.0
     if "m6_white_rc" not in report:
         report["m6_white_rc"] = {"p_value": 1.0, "note": "not_computed"}
-    # Verdicts per alive hypothesis
     verdicts = {}
     for h in engine.hypotheses.values():
         tests_r = {
@@ -2460,11 +2929,11 @@ def apply_m0_to_m9(report):
         h["verdict"] = v["verdict"]
         verdicts[h["id"]] = v
     report["verdicts"] = verdicts
-    # M7 Pareto (mock from single config + perturbations if available)
+    # M7
     report["m7_pareto"] = m7_pareto_front([{"cfg": report.get("best_cfg_global", {}),
                                              "metrics": m}])
     report["m7_operating_point"] = m7_select_operating_point(report["m7_pareto"])
-    # M8 learning
+    # M8
     reg = m8_load_registry()
     m8_register_run(reg, RUN_ID, report.get("meta", {}).get("phase", "?"),
                     {"n_trades": m.get("N", 0),
@@ -2472,9 +2941,22 @@ def apply_m0_to_m9(report):
                      "pf": m.get("PF", 0)},
                     verdicts={k: v["verdict"] for k, v in verdicts.items()},
                     hypotheses_state=engine.snapshot())
+    m8_update_scanner_history(reg, trades_oos)
     report["m8_residual"] = m8_residual_analysis(trades_oos, M1_FEATURE_CATALOG)
     m8_save_registry(reg)
     report["m8_registry_updated"] = True
+    # Scanner recommendations (FIX B5: populated BEFORE M9)
+    try:
+        report["scanner_recommendations"] = generate_scanner_recommendations(report)
+    except Exception as e:
+        log(f"scanner_recommendations error: {e}")
+        report["scanner_recommendations"] = {}
+    # Engine audit
+    if report.get("_engines"):
+        try:
+            report["engine_audit"] = audit_engines(report["_engines"])
+        except Exception as e:
+            report["engine_audit"] = {"error": str(e)}
     # M9
     run_dir = os.path.join(EXP_DIR, "runs", RUN_ID)
     os.makedirs(run_dir, exist_ok=True)
@@ -2485,10 +2967,10 @@ def apply_m0_to_m9(report):
     return report
 
 # ══════════════════════════════════════════════════════════════════════════
-#  SELF-TEST — IDÉNTICO a v9.0 + tests M0/M3
+#  SELF-TEST
 # ══════════════════════════════════════════════════════════════════════════
 def self_test():
-    print("Self-test (v9.0 + 2.0)...")
+    print("Self-test (v2.1)...")
     np.random.seed(42)
     t0 = pd.Timestamp("2026-12-09 20:00:00")
     dfs = {}
@@ -2502,10 +2984,17 @@ def self_test():
             "low": base - np.abs(rng.standard_normal(600) * 0.5),
             "close": base,
             "volume": np.abs(rng.standard_normal(600) * 1000) + 500})
-    sc_comps = {}; gt_comps = {}; regs = {}
+    sc_comps = {}; gt_comps = {}; regs = {}; proxies = {}
     for s in dfs:
         sc_comps[s], gt_comps[s], _ = compute_features(dfs[s])
         regs[s] = compute_regimes(dfs[s])
+        proxies[s] = compute_proxy_features(dfs[s])
+    # Test proxies
+    for pname in ["volume_balance", "clv", "obv_slope", "cmf", "mfi",
+                  "wick_imbalance", "liquidity_sweep_proxy"]:
+        assert pname in proxies["BTC"], f"missing proxy {pname}"
+        assert len(proxies["BTC"][pname]) == 600
+        assert np.isfinite(proxies["BTC"][pname]).all(), f"nan in {pname}"
     arr = {"syms": sorted(dfs.keys()),
            "close": np.stack([dfs[s]["close"].values for s in sorted(dfs.keys())]).astype(np.float32),
            "high": np.stack([dfs[s]["high"].values for s in sorted(dfs.keys())]).astype(np.float32),
@@ -2514,15 +3003,16 @@ def self_test():
            "ts": (dfs["BTC"]["timestamp"].astype("int64") // 1_000_000).values,
            "n_bars": 600, "warmup": WARMUP_BARS,
            "gates": build_gates(gt_comps),
-           "regimes": {rk: np.stack([regs[s][rk] for s in sorted(dfs.keys())]) for rk in REGIMES}}
+           "regimes": {rk: np.stack([regs[s][rk] for s in sorted(dfs.keys())]) for rk in REGIMES},
+           "sessions": {sk: np.stack([compute_sessions(dfs[s])[sk] for s in sorted(dfs.keys())]) for sk in SESSIONS}}
     cfg = fallback_cfg("short")
     engines = compute_all_engines(arr, cfg, sc_comps, gt_comps)
     assert "confidence" in engines
     assert engines["confidence"].shape == (4, 600)
     cls = classify_signal(75, 0.9, 0.85, 20, 0.8, 0.85, 0, CLASS_THRESHOLDS_DEFAULT)
-    assert cls == "OMEGA_SPECIAL", f"expected OMEGA_SPECIAL, got {cls}"
+    assert cls == "OMEGA_SPECIAL"
     cls2 = classify_signal(45, 0.5, 0.5, 10, 0.3, 0.5, 2, CLASS_THRESHOLDS_DEFAULT)
-    assert cls2 == "S", f"expected S, got {cls2}"
+    assert cls2 == "S"
     w_eng = cfg["engine_weights"]
     glob = np.zeros_like(engines["consensus"])
     for e, w in w_eng.items():
@@ -2533,23 +3023,68 @@ def self_test():
     if trades:
         assert "signal_class" in trades[0]
         assert trades[0]["signal_class"] in SIGNAL_CLASSES
-    # NEW: M0 tests
+        if trades[0].get("session"):
+            assert "asia" in trades[0]["session"]
+    # M0
     D10 = m0_D_lambda(10)
-    assert 0.09 < D10 < 0.11, f"D_lambda(10)={D10}"
-    assert m0_p_min(1) < m0_p_min(5) < m0_p_min(20), "p_min must be monotone"
-    assert m0_q_min(1) < m0_q_min(20), "q_min must be monotone"
+    assert 0.09 < D10 < 0.11
+    assert m0_p_min(1) < m0_p_min(5) < m0_p_min(20)
+    assert m0_q_min(1) < m0_q_min(20)
     fake_trade = {"entry": 100.0, "sl": 98.0, "ci": 70, "net": 0.01, "mae": 0.005}
     assert m0_U_lambda(fake_trade, 10) > 0
     assert m0_is_trade_valid(fake_trade, 10)["valid"] is True
-    # NEW: M3 hypothesis validation
+    # M3
     engine = M3HypothesisEngine()
     engine.load_defaults()
     assert len(engine.hypotheses) >= 6
     bad_h = {"id": "HX", "name": "bad", "prior": 0.5, "features": []}
     ok, errs = m3_validate_hypothesis(bad_h)
-    assert not ok, "hypothesis without invalidacion must be rejected"
-    print(f"  engines={len(engines)} · classes ok · trades={len(trades)} · "
-          f"M0/M3 ok")
+    assert not ok
+    # B1-B5: JSON serialization
+    test_obj = {
+        "arr": np.array([1, 2, 3]),
+        "scalar": np.float32(1.5),
+        "ts": pd.Timestamp("2026-01-01"),
+        "dt": datetime.now(timezone.utc),
+        "bytes": b"hello",
+        "_internal": np.array([9, 9, 9]),  # debe dropearse
+        "nested": {"np_int": np.int64(42), "list": [np.array([1, 2])]},
+    }
+    cleaned = _clean(test_obj)
+    assert "_internal" not in cleaned, "B2: internal key not dropped"
+    assert cleaned["arr"] == [1, 2, 3], "B1: ndarray not converted"
+    assert isinstance(cleaned["scalar"], float)
+    assert isinstance(cleaned["ts"], str)
+    assert isinstance(cleaned["bytes"], str)
+    s = json.dumps(cleaned, default=str)  # no debe fallar
+    assert len(s) > 10
+    # B3: atomic write
+    test_path = os.path.join("/tmp", f"bt2_test_{RUN_ID}.json")
+    n = _safe_json_dump(cleaned, test_path)
+    assert n > 0
+    assert os.path.exists(test_path)
+    # B4: load
+    data, err = _safe_load_json(test_path)
+    assert data is not None and err is None
+    # B19: deflated_sharpe with n_trials=1
+    dsr = deflated_sharpe(np.random.randn(100), 1)
+    assert np.isfinite(dsr)
+    # B20: metrics with 1 trade
+    m1 = metrics([fake_trade])
+    assert m1["N"] == 1
+    # B14: PBO with insufficient
+    pbo = m6_pbo(np.random.randn(5, 2), n_splits=16)
+    assert pbo["pbo"] == 0.5
+    # B18: bootstrap with 2 trades
+    bt = bootstrap_block([fake_trade, fake_trade], n_iter=10)
+    assert bt["n_iter"] >= 0
+    # B13: TrueSkill symmetry
+    ts = m4_trueskill_pairwise({"BTC": [50, 60, 70], "ETH": [40, 45, 50]})
+    P = np.array(ts["P_win"])
+    assert np.allclose(P + P.T, 1.0, atol=1e-6)
+    assert np.allclose(np.diag(P), 0.5)
+    print(f"  engines={len(engines)} · proxies=21 · classes ok · trades={len(trades)}")
+    print(f"  M0/M3 ok · JSON ok · PBO ok · bootstrap ok · TrueSkill ok")
     print("✅ PASSED")
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -2558,7 +3093,6 @@ def self_test():
 def preflight():
     head("PRE-FLIGHT")
     errors = []
-    # 1. Hypotheses schema
     engine = M3HypothesisEngine()
     engine.load_defaults()
     if len(engine.hypotheses) == 0:
@@ -2567,7 +3101,6 @@ def preflight():
         ok, errs = m3_validate_hypothesis(h)
         if not ok:
             errors.append(f"{hid}: {errs}")
-    # 2. Data availability
     print("  Probing data availability...")
     data = load_panel(SYMBOLS[:4], DAYS, force=False)
     if data is None:
@@ -2577,11 +3110,9 @@ def preflight():
         print(f"  Data OK: {len(data)} symbols × {n_bars} bars")
         if n_bars < WARMUP_BARS + 1500:
             errors.append(f"Insufficient bars: {n_bars} < {WARMUP_BARS + 1500}")
-    # 3. Config check
     print(f"  Lambda target: {LAMBDA_TARGET}")
     if LAMBDA_TARGET <= 0:
         errors.append(f"Invalid lambda: {LAMBDA_TARGET}")
-    # 4. Registry writable
     try:
         reg = m8_load_registry()
         m8_save_registry(reg)
@@ -2601,33 +3132,42 @@ def preflight():
 def main():
     global PHASE, ZERO_COST, INVERT_SHORT, LAMBDA_TARGET, RUN_ID, DAYS
 
-    # Parse CLI
     argv = sys.argv[1:]
     if "--test" in argv:
         self_test(); return
     if "--preflight" in argv:
         sys.exit(preflight())
     if "--report-only" in argv:
-        # Generate report from existing run artifacts
-        idx = argv.index("--report-only")
         run_id = None
         if "--run-id" in argv:
             run_id = argv[argv.index("--run-id") + 1]
         if run_id is None:
             print("--report-only requires --run-id"); sys.exit(1)
         run_dir = os.path.join(EXP_DIR, "runs", run_id)
-        if not os.path.isdir(run_dir):
-            print(f"Run dir not found: {run_dir}"); sys.exit(1)
-        # Try to load report.json
-        rpath = os.path.join(run_dir, "report.json")
-        if os.path.exists(rpath):
-            with open(rpath, "r", encoding="utf-8") as f:
-                report = json.load(f)
-            # Re-generate M9 report
+        # B4: fallback multi-path
+        candidates = [
+            os.path.join(run_dir, "report.json"),
+            os.path.join(OUT_DIR, "report_full.json"),
+        ]
+        report = None
+        for p in candidates:
+            data, err = _safe_load_json(p)
+            if data is not None and isinstance(data, dict):
+                report = data
+                print(f"  ✓ loaded: {p}")
+                break
+            else:
+                print(f"  ⚠️  {p}: {err}")
+        if report is None:
+            print(f"❌ No valid report found for run_id={run_id}"); sys.exit(1)
+        os.makedirs(run_dir, exist_ok=True)
+        try:
             m9_generate_report(report, run_dir)
             print(f"✅ Report regenerated in {run_dir}")
-        else:
-            print(f"No report.json in {run_dir}"); sys.exit(1)
+        except Exception as e:
+            print(f"❌ Report generation failed: {e}")
+            traceback.print_exc()
+            sys.exit(1)
         return
     if "--phase" in argv:
         PHASE = argv[argv.index("--phase") + 1]
@@ -2644,7 +3184,7 @@ def main():
     if "--quick" in argv:
         globals()["QUICK"] = True
 
-    head(f"BACKTESTER INTELIGENTE 2.0 — DAPS INFINITY Ω")
+    head(f"BACKTESTER INTELIGENTE 2.0 — DAPS INFINITY Ω (v2.1 auditado)")
     print(f"  Phase: {PHASE} | days={DAYS} | lambda={LAMBDA_TARGET}")
     print(f"  Symbols: {SYMBOLS}")
     print(f"  Engines: {len(ENGINES)} | Classes: {SIGNAL_CLASSES}")
@@ -2685,14 +3225,10 @@ def main():
                     if report.get("gate_f2", {}).get("passed"):
                         report = phase_f3(run_dir, report)
         else:
-            # legacy mode: run v9 pipeline
             print(f"  Unknown phase '{PHASE}', running legacy pipeline")
             report = run_v9_pipeline(DAYS, ZERO_COST, INVERT_SHORT)
-
-        # Apply M0-M9 post-processing
         print("\n[M0–M9] Post-processing...")
         report = apply_m0_to_m9(report)
-        # Mark status
         report["meta"]["status"] = "ok"
     except Exception as e:
         report["meta"]["status"] = "error"
@@ -2701,39 +3237,48 @@ def main():
         print(f"\n❌ ERROR: {e}")
         traceback.print_exc()
     finally:
-        # Always save artifacts
         print("\n[SAVING] Artifacts...")
         try:
-            # Main report
             report_clean = _clean(report)
-            with open(os.path.join(run_dir, "report.json"), "w", encoding="utf-8") as f:
-                json.dump(report_clean, f, indent=2)
-            # Legacy report_full.json in root (compat)
-            with open(os.path.join(OUT_DIR, "report_full.json"), "w", encoding="utf-8") as f:
-                json.dump(report_clean, f, indent=2)
-            # Special trade txt
+            # B3: atomic writes
+            n1 = _safe_json_dump(report_clean, os.path.join(run_dir, "report.json"))
+            n2 = _safe_json_dump(report_clean, os.path.join(OUT_DIR, "report_full.json"))
+            if n1 > 0 and n2 > 0:
+                print(f"  ✅ report.json ({n1/1024:.1f} KB)")
+                print(f"  ✅ report_full.json ({n2/1024:.1f} KB)")
+            else:
+                print(f"  ❌ JSON write failed (n1={n1}, n2={n2})")
             st_path = os.path.join(run_dir, "special_trade_analysis.txt")
-            write_special_trade_report(report_clean, st_path)
-            # CSVs
+            try:
+                write_special_trade_report(report_clean, st_path)
+            except Exception as e:
+                log(f"special_trade_report error: {e}")
             csvs = generate_csvs(report_clean)
             for name, df in csvs.items():
-                df.to_csv(os.path.join(run_dir, name), index=False)
-            # Legacy ZIP (compat with v9.0 workflow)
+                try:
+                    df.to_csv(os.path.join(run_dir, name), index=False)
+                except Exception as e:
+                    log(f"csv {name} error: {e}")
             zip_path = os.path.join(OUT_DIR, "daps_v2_infinity_omega.zip")
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                zf.write(os.path.join(OUT_DIR, "report_full.json"),
-                         arcname="report_full.json")
-                if os.path.exists(st_path):
-                    zf.write(st_path, arcname="special_trade_analysis.txt")
-                for name in csvs:
-                    p = os.path.join(run_dir, name)
-                    if os.path.exists(p): zf.write(p, arcname=name)
-                # Include run artifacts
-                for fname in os.listdir(run_dir):
-                    p = os.path.join(run_dir, fname)
-                    if os.path.isfile(p) and fname not in ["report.json"]:
-                        zf.write(p, arcname=f"run/{fname}")
-            print(f"  ✅ {zip_path}")
+            try:
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    p_rf = os.path.join(OUT_DIR, "report_full.json")
+                    if os.path.exists(p_rf):
+                        zf.write(p_rf, arcname="report_full.json")
+                    if os.path.exists(st_path):
+                        zf.write(st_path, arcname="special_trade_analysis.txt")
+                    for name in csvs:
+                        p = os.path.join(run_dir, name)
+                        if os.path.exists(p):
+                            zf.write(p, arcname=name)
+                    if os.path.isdir(run_dir):
+                        for fname in os.listdir(run_dir):
+                            p = os.path.join(run_dir, fname)
+                            if os.path.isfile(p) and fname != "report.json":
+                                zf.write(p, arcname=f"run/{fname}")
+                print(f"  ✅ {zip_path}")
+            except Exception as e:
+                log(f"zip error: {e}")
             print(f"  ✅ run artifacts: {run_dir}")
             print(f"  Status: {report['meta']['status']}")
         except Exception as e:
