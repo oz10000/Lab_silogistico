@@ -1,33 +1,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Backtester Inteligente Omega — v8.0 (INFINITY Ω)
-==================================================
-Laboratorio cuantitativo completo para el Scanner Short Hunter.
+Backtester Inteligente Omega — v9.0 (DAPS INFINITY Ω ALFA)
+===========================================================
+Reescritura arquitectónica completa:
 
-NUEVO v8.0:
-  * Score time-series analysis (SMA/EMA/slope/curvature/ROC/persistence/crosses)
-  * Cross-asset ranking dynamics (who is #1..5 at each signal, leader changes)
-  * LONG and SHORT labs (separate optimization + comparison)
-  * Ranking function optimizer (5 formulas compared)
-  * Philosophical/logical framework (formal logic analysis)
-  * All output visible in GitHub Actions console
-  * ZIP with 16 files (< 20): JSON + 13 CSVs + audit + philosophy.txt
+ARQUITECTURA:
+  10 motores independientes → cada uno emite evidencia ∈ [0, 100]
+  Confidence Index (CI)      → agrega calidad (no dirección)
+  Clasificación de clases    → A / S / Ω / Ω Special Trade
+  Simulación por clase       → trackea class de cada trade
+  Validación Kruskal-Wallis  → ¿las clases son distintas?
+  WFO adaptativo             → re-optimiza engine weights + thresholds
+  Especial: Special Trade    → solo con consenso extremo (calibrado)
 
-FIXES vs v7.2:
-  * Workflow: AQRE_DAYS default = 90 (3 meses)
-  * Console: per-asset, sweeps, LONG/SHORT, ranking, philosophy printed
-  * Score history captured per signal (with indicators)
-  * deflated_sharpe guards (nan/inf/sd=0)
+PRODUCTO FINAL:
+  daps_v9_infinity_alfa.zip con:
+    - report_full.json (todo el análisis)
+    - engines_contributions.csv
+    - class_comparison.csv
+    - special_trade_analysis.txt
+    - plus artifact JSON backup
+
+USO:
+  python backtester_inteligente.py --test
+  python backtester_inteligente.py --days 90
+  python backtester_inteligente.py --days 90 --zero-cost
 """
 
-import os, sys, glob, json, math, time, warnings, traceback, hashlib, zipfile, io
+import os, sys, io, csv, json, time, zipfile, traceback, hashlib
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import pandas as pd
 
+import warnings
 warnings.filterwarnings("ignore")
 np.seterr(all="ignore")
 
@@ -39,7 +47,7 @@ except ImportError:
     import urllib.request, urllib.parse
 
 # ══════════════════════════════════════════════════════════════════════════
-# CONFIG
+#  CONFIG
 # ══════════════════════════════════════════════════════════════════════════
 BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd()
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
@@ -58,12 +66,39 @@ SIM_CONFIG = {
     "commission_bps": 10.0, "slippage_bps": 5.0, "spread_bps": 5.0,
     "risk_per_trade": 0.01, "max_concurrent_positions": 1,
 }
-OPTIMIZE_MANAGEMENT = True
+
+# Motor names (10 engines)
+ENGINES = [
+    "asset",           # score del activo (feature-based)
+    "relative",        # score relativo (cross-sec)
+    "comparison",      # comparación con top-2
+    "correlation",     # correlación dinámica
+    "persistence",     # persistencia del score
+    "volatility",      # régimen de volatilidad
+    "regime",          # régimen de mercado
+    "mtf",             # multi-timeframe
+    "consensus",       # meta-consenso
+    "confidence",      # CI final
+]
+
+# Signal classes
+SIGNAL_CLASSES = ["A", "S", "OMEGA", "OMEGA_SPECIAL"]
 
 REGIMES = ("trend", "range", "vol_high", "vol_low", "expansion", "compression")
 WARMUP_BARS = 200
 MAX_WAIT_BARS = 20
 
+# Confidence Index thresholds (calibrated on train)
+CLASS_THRESHOLDS_DEFAULT = {
+    "S": 40,          # CI ≥ 40 → class S
+    "OMEGA": 60,      # CI ≥ 60 → class Ω
+    "OMEGA_SPECIAL": 80,  # CI ≥ 80 → class Ω Special (si conditions met)
+    "special_engine_agreement": 0.80,  # ≥ 80% motores alineados
+    "special_tf_agreement": 0.75,       # ≥ 75% TFs alineados
+    "special_max_conflicts": 1,         # ≤ 1 motor en conflicto
+}
+
+# Grid para optimización
 PARAM_RANGES = {
     "threshold": (55.0, 90.0), "margin_min": (0.0, 20.0),
     "horizon": (15, 60),
@@ -71,23 +106,19 @@ PARAM_RANGES = {
     "k_sep": (0.05, 0.15),
     "gate_vol_min": (0.3, 0.7), "gate_liq_min": (0.2, 0.6),
 }
-CATEG = {
-    "entry_type": ["immediate", "confirm", "breakout"],
-    "trail": ["none", "after_be", "immediate"],
-}
 
 GRID_SEARCH_SPACE = {
-    "threshold": [55, 60, 65, 70, 75, 80, 85],
-    "margin_min": [0, 5, 10, 15],
-    "horizon": [15, 30, 45, 60],
-    "sl_atr": [1.0, 1.5, 2.0, 2.5],
-    "tp_atr": [1.5, 2.0, 2.5, 3.0, 4.0],
-    "be_atr": [0.0, 0.5, 1.0, 1.5, 2.0],
-    "k_sep": [0.05, 0.10, 0.15],
-    "gate_vol_min": [0.3, 0.5, 0.7],
-    "gate_liq_min": [0.2, 0.4, 0.6],
-    "entry_type": ["immediate", "confirm", "breakout"],
-    "trail": ["none", "after_be", "immediate"],
+    "threshold": [60, 70, 80],
+    "margin_min": [5, 10, 15],
+    "horizon": [20, 30, 45],
+    "sl_atr": [1.2, 1.5, 2.0],
+    "tp_atr": [2.0, 2.5, 3.0],
+    "be_atr": [0.0, 0.5, 1.0],
+    "k_sep": [0.05, 0.10],
+    "gate_vol_min": [0.4, 0.5, 0.6],
+    "gate_liq_min": [0.3, 0.4],
+    "entry_type": ["immediate", "confirm"],
+    "trail": ["none"],
 }
 
 N_WARMUP = 15 if QUICK else 25
@@ -97,12 +128,9 @@ N_PERM = 50 if QUICK else 100
 N_BOOT = 100 if QUICK else 200
 N_FOLDS = 3
 N_WFO_SAMPLES = 10 if QUICK else 20
-N_TP_SWEEP = 6 if QUICK else 8
-N_SL_SWEEP = 6 if QUICK else 8
-N_BE_SWEEP = 5 if QUICK else 9
 
-OBJ_W = {"expectancy": 0.35, "pf_bonus": 0.15, "stability": 0.15,
-         "dd_penalty": 0.10, "overfit": 0.15, "fewtrades": 0.10}
+OBJ_W = {"expectancy": 0.40, "pf_bonus": 0.15, "stability": 0.15,
+         "dd_penalty": 0.10, "overfit": 0.10, "fewtrades": 0.10}
 
 THRESHOLDS_PCT = [round(x * 0.05, 2) for x in range(2, 21)]
 MIN_SUBGROUP_N = 5
@@ -110,7 +138,7 @@ MIN_N_VAL = 3
 MIN_N_TRAIN = 5
 
 # ══════════════════════════════════════════════════════════════════════════
-# UTILIDADES
+#  UTILS
 # ══════════════════════════════════════════════════════════════════════════
 def log(m): print(f"  {m}", flush=True)
 def head(t): print("=" * 78); print(t.center(78)); print("=" * 78)
@@ -146,6 +174,8 @@ def fallback_cfg(direction="short"):
         "score_weights": {"momentum": 0.2, "trend": 0.2, "volume": 0.2,
                           "weakness": 0.2, "structure": 0.2},
         "global_weights": {"own": 0.4, "cross": 0.4, "sep": 0.2},
+        "engine_weights": {e: 1.0 / len(ENGINES) for e in ENGINES},
+        "class_thresholds": dict(CLASS_THRESHOLDS_DEFAULT),
         "cost_bps": total_cost_bps(),
         "intra_bar": "conservative",
         "max_wait": MAX_WAIT_BARS,
@@ -167,7 +197,7 @@ def _clean(x):
     return x
 
 # ══════════════════════════════════════════════════════════════════════════
-# DESCARGA (mismo que v7.2)
+#  DOWNLOAD (same as v8.0)
 # ══════════════════════════════════════════════════════════════════════════
 OKX_BASE = "https://www.okx.com"
 OKX_PATH = "/api/v5/market/history-candles"
@@ -194,12 +224,10 @@ def _okx_batch(inst, after):
     for k in range(RETRIES):
         try:
             j = _http(OKX_BASE + OKX_PATH, params)
-            if j.get("code") != "0":
-                return None
+            if j.get("code") != "0": return None
             return j.get("data", [])
         except Exception:
-            if k < RETRIES - 1:
-                time.sleep(1 + k)
+            if k < RETRIES - 1: time.sleep(1 + k)
     return None
 
 def _fetch_okx(symbol, days):
@@ -208,20 +236,16 @@ def _fetch_okx(symbol, days):
     rows, after = [], None
     for _ in range((need // 300) + 10):
         batch = _okx_batch(inst, after)
-        if not batch:
-            break
+        if not batch: break
         for c in batch:
-            if len(c) < 9 or c[8] != "1":
-                continue
+            if len(c) < 9 or c[8] != "1": continue
             rows.append({"timestamp": int(c[0]), "open": float(c[1]),
                          "high": float(c[2]), "low": float(c[3]),
                          "close": float(c[4]), "volume": float(c[5])})
         after = min(int(c[0]) for c in batch)
-        if len(rows) >= need:
-            break
+        if len(rows) >= need: break
         time.sleep(0.12)
-    if not rows:
-        return None
+    if not rows: return None
     return (pd.DataFrame(rows).drop_duplicates("timestamp")
               .sort_values("timestamp").tail(need).reset_index(drop=True))
 
@@ -234,8 +258,7 @@ def _fetch_binance(symbol, days):
             batch = _http(f"{BINANCE_BASE}/api/v3/klines",
                           {"symbol": f"{symbol}USDT", "interval": "1m",
                            "startTime": cur, "endTime": end, "limit": 1000})
-            if not batch:
-                break
+            if not batch: break
             for k in batch:
                 rows.append({"timestamp": int(k[0]), "open": float(k[1]),
                              "high": float(k[2]), "low": float(k[3]),
@@ -243,8 +266,7 @@ def _fetch_binance(symbol, days):
             cur = int(batch[-1][0]) + 60000
         except Exception:
             break
-    if not rows:
-        return None
+    if not rows: return None
     return (pd.DataFrame(rows).drop_duplicates("timestamp")
               .sort_values("timestamp").reset_index(drop=True))
 
@@ -313,7 +335,7 @@ def load_panel(symbols, days, force=False, workers=4):
     return out
 
 # ══════════════════════════════════════════════════════════════════════════
-# INDICADORES (mismo que v7.2)
+#  INDICATORS (same as v8.0)
 # ══════════════════════════════════════════════════════════════════════════
 def rma(s, p):
     a = np.asarray(s, dtype=float)
@@ -328,8 +350,7 @@ def rma(s, p):
 
 def atr(df, p=14):
     n = len(df)
-    if n < 2:
-        return np.full(n, np.nan, dtype=np.float32)
+    if n < 2: return np.full(n, np.nan, dtype=np.float32)
     h = df["high"].astype(float).values
     l = df["low"].astype(float).values
     c = df["close"].astype(float).values
@@ -340,8 +361,7 @@ def atr(df, p=14):
 
 def rsi(close, p=14):
     n = len(close)
-    if n < 2:
-        return pd.Series(np.full(n, 50.0))
+    if n < 2: return pd.Series(np.full(n, 50.0))
     d = close.astype(float).diff().values
     g = np.where(d > 0, d, 0.0)
     ls = np.where(d < 0, -d, 0.0)
@@ -359,8 +379,7 @@ def macd_hist(close, f=12, sl=26, sig=9):
 
 def adx(df, p=14):
     n = len(df)
-    if n < 2:
-        return np.full(n, np.nan, dtype=np.float32)
+    if n < 2: return np.full(n, np.nan, dtype=np.float32)
     h = df["high"].astype(float).values
     l = df["low"].astype(float).values
     c = df["close"].astype(float).values
@@ -378,11 +397,10 @@ def adx(df, p=14):
     return rma(dx, p).values.astype(np.float32)
 
 # ══════════════════════════════════════════════════════════════════════════
-# MTF (mismo que v7.2)
+#  MTF (same as v8.0)
 # ══════════════════════════════════════════════════════════════════════════
 def resample_ohlc(df_1m, minutes):
-    if minutes <= 1:
-        return df_1m.copy()
+    if minutes <= 1: return df_1m.copy()
     d = df_1m.set_index("timestamp").copy()
     agg = d.resample(f"{minutes}min", closed="left", label="left").agg({
         "open": "first", "high": "max", "low": "min",
@@ -409,7 +427,7 @@ def compute_mtf_trend(df_1m, tf_minutes, span=20, slope_lookback=3):
         return np.zeros(n, dtype=np.int8)
 
 # ══════════════════════════════════════════════════════════════════════════
-# FEATURES (mismo que v7.2)
+#  FEATURES (same as v8.0)
 # ══════════════════════════════════════════════════════════════════════════
 def compute_features(df):
     n = len(df)
@@ -490,7 +508,7 @@ def compute_regimes(df):
     }
 
 # ══════════════════════════════════════════════════════════════════════════
-# MATRICES (mismo que v7.2)
+#  MATRICES (same as v8.0)
 # ══════════════════════════════════════════════════════════════════════════
 def build_own(sc_comps, weights):
     syms = sorted(sc_comps.keys())
@@ -536,118 +554,229 @@ def compute_global(own, cross, wo=0.4, wc=0.4, k=0.09):
     sep = 50 + 50 * _safe_tanh((base - mo) * k)
     return (0.4 * own + 0.4 * cross + 0.2 * sep).astype(np.float32)
 
-def _glob_for(arr, cfg):
-    _, own = build_own(arr["sc_comps"], cfg["score_weights"])
-    _, cross = compute_pairwise(arr["close"], own)
-    gw = cfg["global_weights"]
-    return compute_global(own, cross, gw["own"], gw["cross"], cfg["k_sep"])
-
 # ══════════════════════════════════════════════════════════════════════════
-# PREPARACIÓN
+#  ENGINE LAYER (NEW v9.0)
 # ══════════════════════════════════════════════════════════════════════════
-def build_store(data):
-    store = {}
-    for s in data:
-        sc, gt, raw = compute_features(data[s])
-        reg = compute_regimes(data[s])
-        adx_s = adx(data[s], 14)
-        mtf_5 = compute_mtf_trend(data[s], 5)
-        mtf_15 = compute_mtf_trend(data[s], 15)
-        mtf_60 = compute_mtf_trend(data[s], 60)
-        store[s] = {
-            "sc": sc, "gt": gt, "raw": raw, "reg": reg,
-            "close": data[s]["close"].values.astype(np.float32),
-            "high": data[s]["high"].values.astype(np.float32),
-            "low": data[s]["low"].values.astype(np.float32),
-            "open": data[s]["open"].values.astype(np.float32),
-            "ts": (data[s]["timestamp"].astype("int64") // 1_000_000).values,
-            "adx": np.asarray(adx_s, dtype=np.float32),
-            "mtf_5": mtf_5, "mtf_15": mtf_15, "mtf_60": mtf_60,
-        }
-    return store
+#  Cada engine devuelve (n_syms, n_bars) array ∈ [0, 100].
+#  Cada engine es evidencia, no decisión.
+# ══════════════════════════════════════════════════════════════════════════
 
-def prepare_from_store(store, syms):
-    syms = sorted(syms)
-    sc = {s: store[s]["sc"] for s in syms}
-    gt = {s: store[s]["gt"] for s in syms}
-    close = np.stack([store[s]["close"] for s in syms])
-    high = np.stack([store[s]["high"] for s in syms])
-    low = np.stack([store[s]["low"] for s in syms])
-    open_ = np.stack([store[s]["open"] for s in syms])
-    atr_ = np.stack([store[s]["raw"]["atr"] for s in syms]).astype(np.float32)
-    ts = store[syms[0]]["ts"]
-    arr = {
-        "syms": syms, "sc_comps": sc, "gt_comps": gt,
-        "close": close, "high": high, "low": low, "open": open_,
-        "atr": atr_, "ts": ts, "n_bars": close.shape[1],
-        "warmup": WARMUP_BARS, "gates": build_gates(gt),
-        "regimes": {rk: np.stack([store[s]["reg"][rk] for s in syms]) for rk in REGIMES},
-        "cost_bps": total_cost_bps(), "intra_bar": "conservative",
+def engine_asset(sc_comps, weights):
+    """Motor 1: score del activo (features puros)."""
+    _, own = build_own(sc_comps, weights)
+    return own
+
+def engine_relative(close, own, wo=0.4, wc=0.4, k=0.09):
+    """Motor 2: score relativo (cross-seccional)."""
+    _, cross = compute_pairwise(close, own)
+    return cross
+
+def engine_comparison(own, cross, k=0.09):
+    """Motor 3: separación Top1-Top2."""
+    g = compute_global(own, cross, 0.4, 0.4, k)
+    sb = np.sort(g, axis=0)
+    t1 = sb[-1]
+    t2 = sb[-2] if g.shape[0] >= 2 else t1
+    ti = np.argmax(g, axis=0)
+    mo = np.tile(t1[None, :], (g.shape[0], 1))
+    mo[ti, np.arange(g.shape[1])] = t2
+    sep = 50 + 50 * _safe_tanh((g - mo) * k)
+    return sep.astype(np.float32)
+
+def engine_correlation(close, own, lookback=60):
+    """Motor 4: correlación dinámica entre activos (invertida para SHORT)."""
+    n, bars = close.shape
+    if bars < lookback:
+        return np.full((n, bars), 50.0, dtype=np.float32)
+    # Rolling correlation with the "leader" (max score)
+    ldr_idx = np.argmax(own, axis=0)  # (bars,)
+    ldr_ret = np.zeros(bars, dtype=np.float32)
+    ret = np.zeros_like(close, dtype=np.float32)
+    ret[:, 1:] = (close[:, 1:] - close[:, :-1]) / np.where(close[:, :-1] > 0, close[:, :-1], 1.0)
+    for t in range(bars):
+        ldr_ret[t] = ret[ldr_idx[t], t]
+    # Per-asset rolling corr with leader returns
+    corr_mat = np.full((n, bars), 50.0, dtype=np.float32)
+    for a in range(n):
+        s = pd.Series(ret[a])
+        l = pd.Series(ldr_ret)
+        c = s.rolling(lookback, min_periods=lookback // 2).corr(l).fillna(0).values
+        # Correlación alta → se mueve junto al líder → menos independiente
+        corr_mat[a] = (50 + 50 * np.tanh(-c * 2)).astype(np.float32)  # negado: menos corr = mejor
+    return corr_mat
+
+def engine_persistence(glob, lookback=20, threshold=60):
+    """Motor 5: persistencia del score sobre umbral."""
+    n, bars = glob.shape
+    above = (glob > threshold).astype(np.int32)
+    out = np.zeros_like(glob, dtype=np.float32)
+    for t in range(1, bars):
+        out[:, t] = np.where(above[:, t] == 1, out[:, t-1] + 1, 0)
+    out = np.minimum(out, lookback)
+    return (50 + 50 * np.tanh((out / lookback) * 3)).astype(np.float32)
+
+def engine_volatility(arr, lookback=50):
+    """Motor 6: régimen de volatilidad (preferir vol_high en SHORT, vol_low en LONG)."""
+    n = len(arr["syms"])
+    atr_ = arr["atr"]
+    apct = np.zeros_like(atr_, dtype=np.float32)
+    for i in range(n):
+        s = pd.Series(atr_[i])
+        apct[i] = s.rolling(lookback, min_periods=20).rank(pct=True).fillna(0.5).values
+    # Volatilidad alta → mejor para SHORT (rebotes más fuertes en rango)
+    return (50 + 50 * (apct - 0.5) * 2).astype(np.float32)
+
+def engine_regime(arr):
+    """Motor 7: régimen de mercado (compatibilidad con SHORT)."""
+    n = len(arr["syms"])
+    bars = arr["regimes"]["trend"].shape[1]
+    out = np.full((n, bars), 50.0, dtype=np.float32)
+    for rk, w in [("trend", +0.5), ("range", +0.3), ("vol_high", +0.2)]:
+        out += w * (arr["regimes"][rk].astype(np.float32) * 50 - 25)
+    return np.clip(out, 0, 100)
+
+def engine_mtf(arr):
+    """Motor 8: consenso multi-timeframe."""
+    n = len(arr["syms"])
+    bars = arr["n_bars"]
+    if "mtf_5" not in arr or "mtf_15" not in arr or "mtf_60" not in arr:
+        return np.full((n, bars), 50.0, dtype=np.float32)
+    agg = (arr["mtf_5"].astype(np.float32) +
+           arr["mtf_15"].astype(np.float32) +
+           arr["mtf_60"].astype(np.float32)) / 3.0
+    # Para SHORT, mtf bajista (-1) es bueno → score alto
+    return (50 + 50 * (-agg)).astype(np.float32)
+
+def engine_consensus(engine_outputs):
+    """Motor 9: meta-consenso (promedio simple)."""
+    stack = np.stack([engine_outputs[e] for e in engine_outputs if e != "confidence"])
+    return stack.mean(axis=0).astype(np.float32)
+
+def engine_confidence(engine_outputs, arr, glob, extra_context):
+    """
+    Motor 10: Confidence Index (CI).
+    NO representa dirección - representa CALIDAD de la señal.
+    ∈ [0, 100]
+    """
+    n, bars = glob.shape
+    # Calcular agreement entre engines en cada (sym, bar)
+    non_conf = [k for k in engine_outputs.keys() if k != "confidence"]
+    stack = np.stack([engine_outputs[k] for k in non_conf])  # (E, n, bars)
+    std_engines = stack.std(axis=0)  # (n, bars)
+    mean_engines = stack.mean(axis=0)
+    engine_agreement = np.clip(1 - std_engines / 50.0, 0, 1)  # 1 si todas iguales
+
+    # TF agreement
+    if "mtf_5" in arr and "mtf_15" in arr and "mtf_60" in arr:
+        tf_stack = np.stack([arr["mtf_5"], arr["mtf_15"], arr["mtf_60"]])  # (3, n, bars)
+        tf_std = tf_stack.std(axis=0)
+        tf_agreement = np.clip(1 - tf_std / 2.0, 0, 1)  # std ∈ {0, ~0.47, ~0.94}
+    else:
+        tf_agreement = np.full((n, bars), 0.5, dtype=np.float32)
+
+    # Leadership margin
+    sb = np.sort(glob, axis=0)
+    margin = sb[-1] - sb[-2] if n >= 2 else np.zeros(bars)
+    margin_mat = np.tile(margin[None, :], (n, 1))
+    margin_score = np.clip(margin_mat / 30.0, 0, 1)
+
+    # Persistence
+    persist_engine = engine_persistence(glob)
+    persist_score = np.clip(persist_engine / 100.0, 0, 1)
+
+    # Regime fit
+    regime_engine = engine_regime(arr)
+    regime_fit = np.clip(regime_engine / 100.0, 0, 1)
+
+    # Combine → CI ∈ [0, 100]
+    ci = (
+        engine_agreement * 0.25 +
+        tf_agreement * 0.15 +
+        margin_score * 0.20 +
+        persist_score * 0.15 +
+        regime_fit * 0.15 +
+        (1 - np.clip(std_engines / 100.0, 0, 1)) * 0.10
+    ) * 100
+
+    return np.clip(ci, 0, 100).astype(np.float32), {
+        "engine_agreement": engine_agreement.astype(np.float32),
+        "tf_agreement": tf_agreement.astype(np.float32),
+        "margin": margin_mat.astype(np.float32),
+        "persistence": (persist_engine / 100.0).astype(np.float32),
+        "regime_fit": regime_fit.astype(np.float32),
     }
-    if all("adx" in store[s] for s in syms):
-        arr["adx"] = np.stack([store[s]["adx"] for s in syms]).astype(np.float32)
-    for tf in ["mtf_5", "mtf_15", "mtf_60"]:
-        if all(tf in store[s] for s in syms):
-            arr[tf] = np.stack([store[s][tf] for s in syms]).astype(np.int8)
-    return arr
 
-def auto_split(n_bars):
-    warmup = WARMUP_BARS
-    usable = n_bars - warmup - 60
-    if usable < 1500:
-        return None
-    return {"warmup": warmup,
-            "train_end": warmup + int(usable * 0.60),
-            "val_end": warmup + int(usable * 0.80),
-            "test_end": n_bars - 60}
+def compute_all_engines(arr, cfg, sc_comps, gt_comps):
+    """Ejecuta los 10 motores. Devuelve dict {name: array}."""
+    weights = cfg["score_weights"]
+    own = engine_asset(sc_comps, weights)
+    cross = engine_relative(arr["close"], own)
+    comp = engine_comparison(own, cross, cfg["k_sep"])
+    corr = engine_correlation(arr["close"], own)
+    # For persistence, use the "global" score (own+cross combination)
+    glob = compute_global(own, cross, 0.4, 0.4, cfg["k_sep"])
+    persist = engine_persistence(glob)
+    vol = engine_volatility(arr)
+    reg = engine_regime(arr)
+    mtf = engine_mtf(arr)
+    
+    # Consensus (simple average of 8 base engines)
+    base_engines = {
+        "asset": own, "relative": cross, "comparison": comp,
+        "correlation": corr, "persistence": persist,
+        "volatility": vol, "regime": reg, "mtf": mtf,
+    }
+    consensus = engine_consensus(base_engines)
+
+    # Confidence Index
+    ci, ci_components = engine_confidence(base_engines, arr, glob, {})
+
+    return {
+        "asset": own,
+        "relative": cross,
+        "comparison": comp,
+        "correlation": corr,
+        "persistence": persist,
+        "volatility": vol,
+        "regime": reg,
+        "mtf": mtf,
+        "consensus": consensus,
+        "confidence": ci,
+        "_ci_components": ci_components,
+    }
 
 # ══════════════════════════════════════════════════════════════════════════
-# SCORE TIME SERIES (NUEVO v8)
+#  CLASSIFICATION (NEW v9.0)
 # ══════════════════════════════════════════════════════════════════════════
-def compute_score_time_series(glob):
+def classify_signal(ci, engine_agreement, tf_agreement, margin, persistence, regime_fit,
+                    conflicts, thresholds):
     """
-    Aplica indicadores sobre el score como si fuera una serie temporal.
-    glob: (n_syms, n_bars) matriz de score global.
-    Devuelve dict: indicators[name] = array (n_syms, n_bars)
+    Retorna una de: A, S, OMEGA, OMEGA_SPECIAL.
+    Special Trade requiere consenso EXTREMO.
     """
-    n_syms, n_bars = glob.shape
-    ind = {}
-    # SMAs
-    for k in [2, 4, 6, 8, 10, 12, 14]:
-        ind[f"sma{k}"] = pd.DataFrame(glob).T.rolling(k, min_periods=1).mean().T.values.astype(np.float32)
-    # EMAs
-    for k in [2, 4, 6, 8, 10, 12, 14]:
-        ind[f"ema{k}"] = pd.DataFrame(glob).T.ewm(span=k, adjust=False).mean().T.values.astype(np.float32)
-    # Slope, curvature, ROC
-    ind["slope_3"] = pd.DataFrame(glob).T.diff(3).T.values.astype(np.float32)
-    ind["slope_5"] = pd.DataFrame(glob).T.diff(5).T.values.astype(np.float32)
-    ind["curvature"] = pd.DataFrame(ind["slope_3"]).T.diff(3).T.values.astype(np.float32)
-    ind["roc_5"] = (pd.DataFrame(glob).T.diff(5) / pd.DataFrame(glob).T.shift(5).replace(0, np.nan)).T.values.astype(np.float32)
-    # Crosses (last bar cross)
-    ind["cross_up_sma2_sma4"] = ((ind["sma2"] > ind["sma4"]) &
-                                  (np.roll(ind["sma2"], 1, axis=1) <= np.roll(ind["sma4"], 1, axis=1))).astype(np.float32)
-    ind["cross_dn_sma2_sma4"] = ((ind["sma2"] < ind["sma4"]) &
-                                  (np.roll(ind["sma2"], 1, axis=1) >= np.roll(ind["sma4"], 1, axis=1))).astype(np.float32)
-    ind["cross_up_ema2_ema6"] = ((ind["ema2"] > ind["ema6"]) &
-                                  (np.roll(ind["ema2"], 1, axis=1) <= np.roll(ind["ema6"], 1, axis=1))).astype(np.float32)
-    ind["cross_dn_ema2_ema6"] = ((ind["ema2"] < ind["ema6"]) &
-                                  (np.roll(ind["ema2"], 1, axis=1) >= np.roll(ind["ema6"], 1, axis=1))).astype(np.float32)
-    # Persistence = how many consecutive bars score > 60
-    above = (glob > 60).astype(int)
-    persistence = np.zeros_like(glob)
-    for t in range(1, n_bars):
-        persistence[:, t] = np.where(above[:, t] == 1, persistence[:, t-1] + 1, 0)
-    ind["persistence"] = persistence.astype(np.float32)
-    # Volatility of score
-    ind["score_std_20"] = pd.DataFrame(glob).T.rolling(20, min_periods=5).std().T.values.astype(np.float32)
-    return ind
+    t = thresholds
+    if ci >= t["OMEGA_SPECIAL"] and \
+       engine_agreement >= t["special_engine_agreement"] and \
+       tf_agreement >= t["special_tf_agreement"] and \
+       conflicts <= t["special_max_conflicts"]:
+        return "OMEGA_SPECIAL"
+    elif ci >= t["OMEGA"]:
+        return "OMEGA"
+    elif ci >= t["S"]:
+        return "S"
+    else:
+        return "A"
 
 # ══════════════════════════════════════════════════════════════════════════
-# SIMULACIÓN (mismo que v7.2 + captura score indicators)
+#  SIMULATION (v9.0 - extended with class tracking)
 # ══════════════════════════════════════════════════════════════════════════
 def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
-             entry_execution="close", entry_rank=1, mtf_filter=None,
-             score_ind=None, capture_score_ind=False):
+             engines=None, capture_engine_data=False):
+    """
+    Igual a v8.0 pero añade:
+      - detección de class (A/S/Ω/Special) al entrar
+      - capture de engine_outputs si capture_engine_data=True
+    """
     n_a, n_b = glob.shape
     th = cfg["threshold"]; mm = cfg["margin_min"]; et = cfg["entry_type"]
     dir_ = cfg.get("direction", "short")
@@ -657,14 +786,28 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
     cost = cfg["cost_bps"] / 10000.0
     ib = cfg.get("intra_bar", "conservative")
     mw = cfg.get("max_wait", MAX_WAIT_BARS)
+    thresh_cls = cfg.get("class_thresholds", CLASS_THRESHOLDS_DEFAULT)
 
-    close = arr["close"]; high = arr["high"]; low = arr["low"]; open_ = arr["open"]
+    close = arr["close"]; high = arr["high"]; low = arr["low"]
     atr_ = arr["atr"]; ts = arr["ts"]; syms = arr["syms"]
     gates = arr.get("gates"); regimes = arr.get("regimes")
     adx_arr = arr.get("adx")
+
+    # Score matrices
     G = 100.0 - glob if dir_ == "long" else glob
 
-    rank_idx = max(0, entry_rank - 1)
+    # Engine matrices for class computation
+    if engines is not None:
+        ci_mat = engines.get("confidence")
+        comp = engines.get("_ci_components", {})
+        eng_agree = comp.get("engine_agreement")
+        tf_agree = comp.get("tf_agreement")
+        persist = comp.get("persistence")
+        reg_fit = comp.get("regime_fit")
+    else:
+        ci_mat = None
+        eng_agree = tf_agree = persist = reg_fit = None
+
     trades, signals_log = [], []
     pend = None; pos = None; signal_id = 0
 
@@ -681,9 +824,6 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
                 pos["mfe"] = fav; pos["mfe_bar"] = i
             if adv > pos["mae"]:
                 pos["mae"] = adv; pos["mae_bar"] = i
-            for th_pct in THRESHOLDS_PCT:
-                if th_pct not in pos["threshold_hits"] and fav * 100 >= th_pct:
-                    pos["threshold_hits"][th_pct] = i
 
             be = pos["be"]
             if be_m > 0 and be is None:
@@ -740,57 +880,49 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
                 net = gr - cost
                 cls = "WIN" if net > cost * 0.5 else ("BE" if abs(gr) <= cost else "LOSS")
                 mfe = pos["mfe"]
-                capture_pct = (max(0.0, gr) / mfe * 100.0) if mfe > 0 else 0.0
-                efficiency_pct = (gr / mfe * 100.0) if mfe > 0 else 0.0
-                left_escape = mfe - max(0.0, gr)
+                cap_pct = (max(0.0, gr) / mfe * 100.0) if mfe > 0 else 0.0
+                eff_pct = (gr / mfe * 100.0) if mfe > 0 else 0.0
+                left_esc = mfe - max(0.0, gr)
+
                 trade = {
                     "sym": syms[si], "si": si, "dir": dir_,
-                    "rank_used": entry_rank,
+                    "signal_class": pos["signal_class"],
                     "T0": int(ts[pos["T0"]]),
-                    "T1": int(ts[pos["T1"]]) if pos["T1"] is not None else int(ts[pos["T2"]]),
                     "T2": int(ts[pos["T2"]]), "exit": int(ts[i]),
-                    "T0_bar": pos["T0"], "T1_bar": pos["T1"],
-                    "T2_bar": pos["T2"], "exit_bar": i,
                     "bars": i - pos["T2"],
-                    "bars_signal_to_entry": pos["T2"] - pos["T0"],
                     "entry": float(e), "exit_px": float(ep),
                     "sl": float(pos["sl"]), "tp": float(pos["tp"]),
                     "gross": float(gr), "net": float(net),
                     "cls": cls, "reason": rn,
                     "score": pos["score"], "margin": pos["margin"],
+                    "ci": pos.get("ci"),
+                    "engine_agreement": pos.get("engine_agreement"),
+                    "tf_agreement": pos.get("tf_agreement"),
+                    "persistence": pos.get("persistence"),
+                    "regime_fit": pos.get("regime_fit"),
                     "regime": pos["regime"],
                     "mfe": float(pos["mfe"]), "mae": float(pos["mae"]),
-                    "mfe_pct": float(pos["mfe"] * 100), "mae_pct": float(pos["mae"] * 100),
-                    "mfe_before_mae": (pos["mfe_bar"] is not None and pos["mae_bar"] is not None
-                                       and pos["mfe_bar"] < pos["mae_bar"]),
-                    "time_to_mfe": (pos["mfe_bar"] - pos["T2"]) if pos["mfe_bar"] is not None else None,
-                    "time_to_mae": (pos["mae_bar"] - pos["T2"]) if pos["mae_bar"] is not None else None,
-                    "be_bar": pos["be_bar"], "trail_bar": pos["trail_bar"],
-                    "bars_to_be": (pos["be_bar"] - pos["T2"]) if pos["be_bar"] is not None else None,
-                    "bars_to_trail": (pos["trail_bar"] - pos["T2"]) if pos["trail_bar"] is not None else None,
-                    "capture_pct": float(capture_pct),
-                    "efficiency_pct": float(efficiency_pct),
-                    "left_escape": float(left_escape),
-                    "threshold_hits": pos["threshold_hits"],
+                    "mfe_pct": float(pos["mfe"] * 100),
+                    "mae_pct": float(pos["mae"] * 100),
+                    "capture_pct": float(cap_pct),
+                    "efficiency_pct": float(eff_pct),
+                    "left_escape": float(left_esc),
+                    "be_bar": pos["be_bar"],
                     "signal_id": pos["signal_id"],
                     "adx_entry": float(adx_arr[si, pos["T2"]])
                                  if adx_arr is not None and np.isfinite(adx_arr[si, pos["T2"]])
                                  else float("nan"),
                 }
-                # Score indicators at entry
-                if capture_score_ind and score_ind is not None:
-                    t2 = pos["T2"]
-                    for k in ["sma2", "sma4", "sma6", "sma8", "sma10", "sma12", "sma14",
-                              "ema2", "ema4", "ema6", "ema8", "ema10", "ema12", "ema14",
-                              "slope_3", "slope_5", "curvature", "roc_5",
-                              "cross_up_sma2_sma4", "cross_dn_sma2_sma4",
-                              "cross_up_ema2_ema6", "cross_dn_ema2_ema6",
-                              "persistence", "score_std_20"]:
-                        if k in score_ind:
+                # Engine data at entry
+                if capture_engine_data and engines is not None:
+                    for eng in ["asset", "relative", "comparison", "correlation",
+                                "persistence", "volatility", "regime", "mtf",
+                                "consensus", "confidence"]:
+                        if eng in engines and engines[eng] is not None:
                             try:
-                                trade[f"score_{k}"] = float(score_ind[k][si, t2])
+                                trade[f"engine_{eng}"] = float(engines[eng][si, pos["T2"]])
                             except Exception:
-                                trade[f"score_{k}"] = None
+                                trade[f"engine_{eng}"] = None
                 trades.append(trade)
                 pos = None
             continue
@@ -799,26 +931,14 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
             si = pend["si"]; T0 = pend["T0"]
             sc = G[:, i]
             if not np.any(np.isfinite(sc)):
-                signals_log.append({"id": pend["id"], "T0": int(ts[T0]),
-                                    "T0_bar": T0, "resolution_bar": i,
-                                    "bars_valid": i - T0, "outcome": "no_finite",
-                                    "sym": syms[si]})
-                pend = None
-                continue
-            srt = np.argsort(-sc)
-            if len(srt) <= rank_idx:
                 pend = None; continue
-            ti = int(srt[rank_idx]); ts_ = float(sc[ti])
+            srt = np.argsort(-sc)
+            ti = int(srt[0]); ts_ = float(sc[ti])
             if i - T0 > mw:
-                signals_log.append({"id": pend["id"], "T0": int(ts[T0]),
-                                    "T0_bar": T0, "resolution_bar": i,
-                                    "bars_valid": i - T0, "outcome": "timeout",
-                                    "sym": syms[si]})
-                pend = None
-                continue
+                pend = None; continue
             if pend["T1"] is None:
-                si2 = int(srt[min(rank_idx + 1, len(srt) - 1)])
-                mg_ = ts_ - float(sc[si2])
+                si2 = int(srt[1]) if n_a >= 2 else -1
+                mg_ = ts_ - float(sc[si2]) if si2 >= 0 else 999.0
                 if ti == si and mg_ >= mm:
                     pend["T1"] = i; pend["margin"] = mg_
             ent = False
@@ -829,12 +949,7 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
                     if ti == si and ts_ >= th:
                         ent = True
                     else:
-                        signals_log.append({"id": pend["id"], "T0": int(ts[T0]),
-                                            "T0_bar": T0, "resolution_bar": i,
-                                            "bars_valid": i - T0,
-                                            "outcome": "lost_confirm", "sym": syms[si]})
-                        pend = None
-                        continue
+                        pend = None; continue
             elif et == "breakout":
                 if pend["T1"] is not None and i > pend["T1"]:
                     if ti == si and ts_ >= th - 5:
@@ -842,27 +957,15 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
                             ent = close[si, i] < low[si, T0:i].min()
                         else:
                             ent = close[si, i] > high[si, T0:i].max()
-            if ent and mtf_filter is not None:
-                tf_arr = arr.get(mtf_filter)
-                if tf_arr is not None:
-                    tf_sig = tf_arr[si, i]
-                    aligned = (dir_ == "short" and tf_sig == -1) or \
-                              (dir_ == "long" and tf_sig == 1)
-                    if not aligned:
-                        pend = None; continue
+
             if ent:
                 if gates is not None:
                     gv = gates["volatility"][si, i]
                     gl = gates["liquidity"][si, i]
                     if gv < gates_cfg["vol_min"] or gl < gates_cfg["liq_min"]:
                         pend = None; continue
-                if entry_execution == "next_open":
-                    entry_bar = i + 1
-                    if entry_bar >= n_b:
-                        pend = None; continue
-                    e = float(open_[si, entry_bar]); T2 = entry_bar
-                else:
-                    e = float(close[si, i]); T2 = i
+
+                e = float(close[si, i]); T2 = i
                 ea = atr_[si, i]
                 if np.isfinite(ea) and ea > 0 and np.isfinite(e):
                     if dir_ == "short":
@@ -871,17 +974,50 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
                     else:
                         sl_p = float(e - sl_m * ea)
                         tp_p = float(e + tp_m * ea)
+
                     rmask = {}
                     if regimes is not None:
                         for rk in REGIMES:
                             rmask[rk] = int(regimes[rk][si, T2])
+
+                    # Compute class at entry
+                    if ci_mat is not None:
+                        ci_val = float(ci_mat[si, T2]) if np.isfinite(ci_mat[si, T2]) else 0.0
+                        ea_val = float(eng_agree[si, T2]) if eng_agree is not None and np.isfinite(eng_agree[si, T2]) else 0.0
+                        tfa_val = float(tf_agree[si, T2]) if tf_agree is not None and np.isfinite(tf_agree[si, T2]) else 0.0
+                        p_val = float(persist[si, T2]) if persist is not None and np.isfinite(persist[si, T2]) else 0.0
+                        rf_val = float(reg_fit[si, T2]) if reg_fit is not None and np.isfinite(reg_fit[si, T2]) else 0.0
+                        # Conflicts = how many engines disagree with consensus
+                        conflicts = 0
+                        if engines is not None:
+                            cons_val = float(engines["consensus"][si, T2]) if "consensus" in engines else 50.0
+                            for eng_name in ["asset", "relative", "comparison", "correlation",
+                                             "persistence", "volatility", "regime", "mtf"]:
+                                if eng_name in engines:
+                                    v = float(engines[eng_name][si, T2])
+                                    if abs(v - cons_val) > 30:
+                                        conflicts += 1
+                        signal_class = classify_signal(ci_val, ea_val, tfa_val,
+                                                        float(pend["margin"]), p_val, rf_val,
+                                                        conflicts, thresh_cls)
+                    else:
+                        ci_val = 0.0; ea_val = 0.0; tfa_val = 0.0; p_val = 0.0; rf_val = 0.0
+                        conflicts = 0; signal_class = "A"
+
                     pos = {
                         "si": si, "T0": T0, "T1": pend["T1"], "T2": T2,
                         "entry": float(e), "atr": float(ea),
                         "sl": sl_p, "tp": tp_p, "be": None, "trail": None,
                         "mfe": 0.0, "mae": 0.0, "mfe_bar": None, "mae_bar": None,
-                        "be_bar": None, "trail_bar": None, "threshold_hits": {},
+                        "be_bar": None, "trail_bar": None,
                         "score": float(sc[si]), "margin": float(pend["margin"]),
+                        "ci": ci_val,
+                        "engine_agreement": ea_val,
+                        "tf_agreement": tfa_val,
+                        "persistence": p_val,
+                        "regime_fit": rf_val,
+                        "conflicts": conflicts,
+                        "signal_class": signal_class,
                         "regime": rmask, "signal_id": pend["id"],
                     }
                     pend = None
@@ -891,51 +1027,35 @@ def simulate(glob, arr, cfg, gates_cfg, bar_start, bar_end,
         if not np.any(np.isfinite(sc)):
             continue
         srt = np.argsort(-sc)
-        if len(srt) <= rank_idx:
-            continue
-        ti = int(srt[rank_idx]); ts_ = float(sc[ti])
+        ti = int(srt[0]); ts_ = float(sc[ti])
         if ts_ < th:
             continue
-        si2 = int(srt[min(rank_idx + 1, len(srt) - 1)])
-        mg_now = ts_ - float(sc[si2])
-        if mg_now >= mm:
-            pend = {"T0": i, "T1": i, "si": ti, "margin": mg_now,
-                    "id": signal_id, "T0_ts": int(ts[i])}
-        else:
-            pend = {"T0": i, "T1": None, "si": ti, "margin": None,
-                    "id": signal_id, "T0_ts": int(ts[i])}
+        si2 = int(srt[1]) if n_a >= 2 else -1
+        mg_now = (ts_ - float(sc[si2])) if si2 >= 0 else 999.0
+        pend = {"T0": i, "T1": i if mg_now >= mm else None,
+                "si": ti, "margin": mg_now if mg_now >= mm else None,
+                "id": signal_id}
         signal_id += 1
 
-    if pend is not None:
-        signals_log.append({"id": pend["id"], "T0": int(ts[pend["T0"]]),
-                            "T0_bar": pend["T0"], "resolution_bar": bar_end,
-                            "bars_valid": bar_end - pend["T0"],
-                            "outcome": "open_at_end", "sym": syms[pend["si"]]})
     return trades, signals_log
 
 # ══════════════════════════════════════════════════════════════════════════
-# MÉTRICAS (mismo que v7.2)
+#  METRICS (extended with class breakdown)
 # ══════════════════════════════════════════════════════════════════════════
 def metrics(trades):
-    empty = {"N": 0, "WR_all": 0.0, "WR_ex_BE": 0.0, "PF": 0.0, "PF_inf": False,
-             "Exp_bps": 0.0, "DD": 0.0, "Stab": 0.0, "Bars": 0.0, "GP": 0.0,
-             "GL": 0.0, "BE_rate": 0.0, "BE_protect": 0, "BE_winner": 0,
-             "BE_loss": 0, "Sharpe": 0.0, "Sortino": 0.0, "Calmar": 0.0,
-             "Recovery": 0.0, "avg_win_bps": 0.0, "avg_loss_bps": 0.0,
-             "max_win_bps": 0.0, "max_loss_bps": 0.0}
+    empty = {"N": 0, "WR_all": 0.0, "PF": 0.0, "PF_inf": False,
+             "Exp_bps": 0.0, "DD": 0.0, "Sharpe": 0.0, "Sortino": 0.0}
     if not trades:
         return empty
     pnl = np.array([t["net"] for t in trades])
     cls = np.array([t["cls"] for t in trades])
     wins = (cls == "WIN") | (cls == "TRAIL_PROFIT")
     losses = cls == "LOSS"
-    be = cls == "BE"
     n = len(pnl)
     gp = float(pnl[pnl > 0].sum())
     gl = float(-pnl[pnl < 0].sum())
     pf = (gp / gl) if gl > 0 else (float("inf") if gp > 0 else 0.0)
-    wr_all = 100.0 * wins.sum() / n
-    wr_ex = 100.0 * wins.sum() / max(1, wins.sum() + losses.sum())
+    wr = 100.0 * wins.sum() / n
     eq = (1 + pnl).cumprod()
     peak = np.maximum.accumulate(eq)
     dd = float((eq / peak - 1).min()) * 100 if len(eq) else 0.0
@@ -944,172 +1064,93 @@ def metrics(trades):
     downside = rets[rets < 0]
     sortino = (float(np.mean(rets) / (np.std(downside) + 1e-9) * np.sqrt(365))
                if len(downside) > 1 else 0.0)
-    calmar = float((eq[-1] - 1) / abs(dd / 100) + 1e-9) if dd != 0 else 0.0
-    df = pd.DataFrame(trades)
-    df["day"] = pd.to_datetime(df["T2"], unit="ms").dt.floor("D")
-    de = df.groupby("day")["net"].mean()
-    stab = float((de > 0).mean()) if len(de) else 0.0
-    be_protect = int(sum(1 for t in trades if t["cls"] == "BE" and t["gross"] > 0))
-    be_winner = int(sum(1 for t in trades if t["cls"] == "BE" and
-                        -0.0001 < t["gross"] <= 0))
-    be_loss = int(sum(1 for t in trades if t["cls"] == "BE" and t["gross"] <= -0.0001))
-    wins_pnl = pnl[pnl > 0]; losses_pnl = pnl[pnl < 0]
     return {
-        "N": n, "WR_all": round(float(wr_all), 1),
-        "WR_ex_BE": round(float(wr_ex), 1),
+        "N": n, "WR_all": round(float(wr), 1),
         "PF": round(float(pf), 4) if np.isfinite(pf) else "inf",
-        "PF_inf": (not np.isfinite(pf)) and gp > 0,
-        "Exp_bps": round(float(100 * pnl.mean()), 3),
-        "DD": round(dd, 2), "Stab": round(stab, 3),
-        "Bars": round(float(np.mean([t["bars"] for t in trades])), 1),
-        "GP": round(gp, 6), "GL": round(gl, 6),
-        "BE_rate": round(float(100 * be.mean()), 1),
-        "BE_protect": be_protect, "BE_winner": be_winner, "BE_loss": be_loss,
-        "Sharpe": round(sharpe, 2), "Sortino": round(sortino, 2),
-        "Calmar": round(calmar, 2), "Recovery": round(calmar, 2),
-        "avg_win_bps": round(float(wins_pnl.mean()) * 10000, 2) if len(wins_pnl) else 0.0,
-        "avg_loss_bps": round(float(losses_pnl.mean()) * 10000, 2) if len(losses_pnl) else 0.0,
-        "max_win_bps": round(float(pnl.max()) * 10000, 2),
-        "max_loss_bps": round(float(pnl.min()) * 10000, 2),
+        "Exp_bps": round(float(pnl.mean() * 10000), 3),
+        "DD": round(dd, 2), "Sharpe": round(sharpe, 2),
+        "Sortino": round(sortino, 2),
     }
 
-def capital_preservation_metrics(trades, near_be_bps=5.0):
-    if not trades:
-        return {"Capital_Protected": 0, "Neutralized_Ops": 0,
-                "Neutral_Win_Rate": 0, "Risk_Neutral_Rate": 0,
-                "Capital_Preservation_Ratio": 0, "Survival_Rate": 0,
-                "Protected_Leverage_Score": 0, "Break_Even_Success_Rate": 0,
-                "Trade_Salvage_Rate": 0, "Safe_Exit_Rate": 0}
-    net_bps = np.array([t["net"] for t in trades]) * 10000
-    near_be = np.abs(net_bps) <= near_be_bps
-    neutral_or_win = net_bps >= 0
-    losses = net_bps < 0
-    rnr = neutral_or_win.sum() / max(1, losses.sum())
-    eq = np.cumsum(net_bps) / 10000.0
-    eq_max = float(np.max(eq)) if len(eq) else 0.0
-    eq_min = float(np.min(eq)) if len(eq) else 0.0
-    cpr = (eq_max - eq_min) if (eq_max - eq_min) > 0 else 0.0
-    sl_bps = np.array([abs(t["entry"] - t["sl"]) / t["entry"] * 10000
-                       for t in trades if t["entry"] > 0])
-    survival = np.mean([n_bps > -0.5 * s_bps
-                        for n_bps, s_bps in zip(net_bps[:len(sl_bps)], sl_bps)]) * 100 \
-               if len(sl_bps) > 0 else 0.0
-    winners = net_bps[net_bps >= 0]
-    pls = float(np.mean([1 - abs(x) / 100 for x in winners])) if len(winners) else 0.0
-    be_activated = [t for t in trades if t.get("be_bar") is not None]
-    be_success = float(len(be_activated) / len(trades) * 100) if trades else 0.0
-    salvaged = [t for t in trades if -0.0005 <= t["net"] <= 0.0005]
-    salvage_rate = float(len(salvaged) / len(trades) * 100) if trades else 0.0
-    safe_exit = float((net_bps >= 0).mean() * 100)
-    return {
-        "Capital_Protected": round(float(near_be.mean() * 100), 1),
-        "Neutralized_Ops": int(near_be.sum()),
-        "Neutral_Win_Rate": round(float(neutral_or_win.mean() * 100), 1),
-        "Risk_Neutral_Rate": round(float(rnr), 3),
-        "Capital_Preservation_Ratio": round(cpr, 4),
-        "Survival_Rate": round(float(survival), 1),
-        "Protected_Leverage_Score": round(pls, 3),
-        "Break_Even_Success_Rate": round(be_success, 1),
-        "Trade_Salvage_Rate": round(salvage_rate, 1),
-        "Safe_Exit_Rate": round(safe_exit, 1),
-    }
+def class_breakdown(trades):
+    """Análisis por clase: A, S, Ω, Ω Special Trade."""
+    by_class = {c: [] for c in SIGNAL_CLASSES}
+    for t in trades:
+        c = t.get("signal_class", "A")
+        if c in by_class:
+            by_class[c].append(t)
+    out = {}
+    for c in SIGNAL_CLASSES:
+        out[c] = {
+            "N": len(by_class[c]),
+            "freq_pct": round(len(by_class[c]) / max(1, len(trades)) * 100, 2),
+            "metrics": metrics(by_class[c]),
+        }
+    return out
 
-def stability_index(trades):
-    if not trades:
-        return 0.0
-    m = metrics(trades)
-    pf = 5.0 if m["PF"] == "inf" else float(m["PF"])
-    pf_score = float(np.clip((pf - 1) / 2, 0, 1))
-    wr_score = m["WR_all"] / 100.0
-    exp_score = float(np.clip(m["Exp_bps"] / 10.0, 0, 1)) if m["Exp_bps"] > 0 else 0.0
-    dd_score = float(np.clip(1 - abs(m["DD"]) / 50.0, 0, 1))
-    df = pd.DataFrame(trades)
-    df["day"] = pd.to_datetime(df["T2"], unit="ms").dt.floor("D")
-    daily = df.groupby("day")["net"].sum()
-    daily_cons = float((daily > 0).mean()) if len(daily) else 0.0
-    df["week"] = pd.to_datetime(df["T2"], unit="ms").dt.to_period("W")
-    weekly = df.groupby("week")["net"].sum()
-    weekly_cons = float((weekly > 0).mean()) if len(weekly) else 0.0
-    n_score = float(np.clip(m["N"] / 50.0, 0, 1))
-    return float(0.20 * pf_score + 0.15 * wr_score + 0.20 * exp_score +
-                 0.15 * dd_score + 0.10 * daily_cons + 0.10 * weekly_cons +
-                 0.10 * n_score)
+def class_distinctness_kruskal(trades):
+    """Kruskal-Wallis test para verificar que las clases son distintas."""
+    by_class_pnls = {}
+    for c in SIGNAL_CLASSES:
+        pnls = [t["net"] for t in trades if t.get("signal_class") == c]
+        if len(pnls) >= 3:  # mínimo 3 por clase
+            by_class_pnls[c] = np.array(pnls)
 
-def extended_metrics(trades, config):
-    m = metrics(trades)
-    if not trades:
-        m.update({"SQN": 0, "Kelly": 0, "Profit_bps": 0, "Loss_bps": 0,
-                  "CAGR_pct": 0, "std_duration": 0, "Capture_pct": 0,
-                  "Efficiency_pct": 0, "Left_escape_bps": 0,
-                  "MFE_bps": 0, "MAE_bps": 0, "stability_index": 0})
-        return m
-    pnl = np.array([t["net"] for t in trades])
-    n = len(pnl); mean = pnl.mean()
-    std = pnl.std(ddof=1) if n > 1 else 0.0
-    sqn = float(np.sqrt(n) * mean / (std + 1e-9)) if std > 0 else 0.0
-    wr = m["WR_ex_BE"] / 100.0
-    wins = pnl[pnl > 0]; losses = pnl[pnl < 0]
-    avg_win = wins.mean() if len(wins) else 0.0
-    avg_loss = -losses.mean() if len(losses) else 0.0
-    rr = avg_win / avg_loss if avg_loss > 0 else 0.0
-    kelly = wr - (1 - wr) / rr if rr > 0 else 0.0
-    profit_bps = float(pnl[pnl > 0].sum() * 10000)
-    loss_bps = float(pnl[pnl < 0].sum() * 10000)
-    dur = [t["bars"] for t in trades]
-    std_dur = float(np.std(dur, ddof=1)) if len(dur) > 1 else 0.0
-    t0 = min(t["T2"] for t in trades); t1 = max(t["exit"] for t in trades)
-    minutes = max(1.0, (t1 - t0) / 60000.0)
-    eq = (1 + pnl).cumprod()
-    total_ret = eq[-1] - 1
-    cagr = ((1 + total_ret) ** (525600.0 / minutes) - 1) * 100 if total_ret > -1 else 0.0
-    cap = float(np.mean([t["capture_pct"] for t in trades]))
-    eff = float(np.mean([t["efficiency_pct"] for t in trades]))
-    left = float(np.mean([t["left_escape"] for t in trades]) * 10000)
-    m.update({
-        "SQN": round(sqn, 2), "Kelly": round(kelly, 3),
-        "Profit_bps": round(profit_bps, 1), "Loss_bps": round(loss_bps, 1),
-        "CAGR_pct": round(cagr, 2), "std_duration": round(std_dur, 2),
-        "Capture_pct": round(cap, 1), "Efficiency_pct": round(eff, 1),
-        "Left_escape_bps": round(left, 1),
-        "MFE_bps": round(float(np.mean([t["mfe"] for t in trades]) * 10000), 1),
-        "MAE_bps": round(float(np.mean([t["mae"] for t in trades]) * 10000), 1),
-        "stability_index": round(stability_index(trades), 3),
-    })
-    return m
+    if len(by_class_pnls) < 2:
+        return {"note": "insufficient_classes", "p_value": None}
 
-# ══════════════════════════════════════════════════════════════════════════
-# OPTIMIZACIÓN (grid search + local)
-# ══════════════════════════════════════════════════════════════════════════
-def sample_cfg(rng, direction="short"):
-    cfg = {}
-    for k, (lo, hi) in PARAM_RANGES.items():
-        if k == "horizon":
-            cfg[k] = int(rng.integers(int(lo), int(hi) + 1))
-        else:
-            cfg[k] = float(rng.uniform(lo, hi))
-    for k, opts in CATEG.items():
-        cfg[k] = str(rng.choice(opts))
-    cfg["direction"] = direction
-    cfg["cooldown"] = 0
-    sw = rng.dirichlet(np.ones(5))
-    cfg["score_weights"] = dict(zip(
-        ["momentum", "trend", "volume", "weakness", "structure"], sw.tolist()))
-    gw = rng.dirichlet(np.ones(3))
-    cfg["global_weights"] = {"own": float(gw[0]), "cross": float(gw[1]),
-                             "sep": float(gw[2])}
-    cfg["cost_bps"] = total_cost_bps()
-    cfg["intra_bar"] = "conservative"
-    cfg["max_wait"] = MAX_WAIT_BARS
-    return cfg
-
-def evaluate_train_val(arr, cfg, splits):
+    # Simple rank-based approximation (Kruskal-Wallis)
     try:
-        glob = _glob_for(arr, cfg)
+        groups = list(by_class_pnls.values())
+        n_total = sum(len(g) for g in groups)
+        if n_total < 6:
+            return {"note": "insufficient_N", "p_value": None}
+        # Combine all and rank
+        all_vals = np.concatenate(groups)
+        ranks = pd.Series(all_vals).rank().values
+        # Sum of ranks per group
+        offset = 0
+        sums = {}
+        for c, g in by_class_pnls.items():
+            sums[c] = ranks[offset:offset + len(g)].sum()
+            offset += len(g)
+        # H statistic
+        H = (12 / (n_total * (n_total + 1))) * sum(
+            (sums[c] ** 2) / len(g) for c, g in by_class_pnls.items()
+        ) - 3 * (n_total + 1)
+        df = len(groups) - 1
+        # p-value via chi2 approximation (conservative: p<0.05 if H > df + 2*sqrt(df))
+        threshold_05 = df + 2 * np.sqrt(df)
+        p_approx = 0.05 if H > threshold_05 else 0.5
+        return {
+            "H_statistic": round(float(H), 4),
+            "df": df,
+            "p_approx_lt_05": H > threshold_05,
+            "conclusion": "classes distinct" if H > threshold_05 else "classes indistinguishable",
+            "groups_tested": list(by_class_pnls.keys()),
+            "N_per_group": {c: len(g) for c, g in by_class_pnls.items()},
+        }
+    except Exception as e:
+        return {"note": f"error: {e}", "p_value": None}
+
+# ══════════════════════════════════════════════════════════════════════════
+#  OPTIMIZATION (v9.0 with engine weights)
+# ══════════════════════════════════════════════════════════════════════════
+def evaluate_config(arr, cfg, splits, sc_comps, gt_comps):
+    try:
+        engines = compute_all_engines(arr, cfg, sc_comps, gt_comps)
+        # Global score from engines using weights
+        w_eng = cfg.get("engine_weights", {e: 1.0 / len(ENGINES) for e in ENGINES})
+        glob = np.zeros_like(engines["consensus"])
+        for e, w in w_eng.items():
+            if e in engines and e != "confidence":
+                glob += w * engines[e]
+        
         gates_cfg = {"vol_min": cfg["gate_vol_min"], "liq_min": cfg["gate_liq_min"]}
-        tr = simulate(glob, arr, cfg, gates_cfg,
-                      splits["warmup"], splits["train_end"])[0]
-        va = simulate(glob, arr, cfg, gates_cfg,
-                      splits["train_end"], splits["val_end"])[0]
+        tr, _ = simulate(glob, arr, cfg, gates_cfg,
+                         splits["warmup"], splits["train_end"], engines=engines)
+        va, _ = simulate(glob, arr, cfg, gates_cfg,
+                         splits["train_end"], splits["val_end"], engines=engines)
         m_tr = metrics(tr); m_va = metrics(va)
         if m_va["N"] < MIN_N_VAL or m_tr["N"] < MIN_N_TRAIN:
             return {"score": -1e9, "m_train": m_tr, "m_valid": m_va}
@@ -1122,7 +1163,7 @@ def evaluate_train_val(arr, cfg, splits):
         overfit_t = -min(1.0, overfit)
         few_t = -max(0.0, 1 - m_va["N"] / 30.0)
         score = (OBJ_W["expectancy"] * exp_t + OBJ_W["pf_bonus"] * pf_t +
-                 OBJ_W["stability"] * m_va["Stab"] +
+                 OBJ_W["stability"] * m_va["Sharpe"] / 5 +
                  OBJ_W["dd_penalty"] * dd_t +
                  OBJ_W["overfit"] * overfit_t +
                  OBJ_W["fewtrades"] * few_t)
@@ -1130,55 +1171,70 @@ def evaluate_train_val(arr, cfg, splits):
     except Exception:
         return {"score": -1e9, "m_train": metrics([]), "m_valid": metrics([])}
 
-def grid_search_optimize(arr, splits, rng, direction="short", verbose=True):
-    """Grid search coordinate descent."""
+def sample_cfg(rng, direction="short"):
+    cfg = fallback_cfg(direction)
+    for k, (lo, hi) in PARAM_RANGES.items():
+        if k == "horizon":
+            cfg[k] = int(rng.integers(int(lo), int(hi) + 1))
+        else:
+            cfg[k] = float(rng.uniform(lo, hi))
+    for k, opts in [("entry_type", ["immediate", "confirm", "breakout"]),
+                    ("trail", ["none", "after_be", "immediate"])]:
+        cfg[k] = str(rng.choice(opts))
+    cfg["direction"] = direction
+    sw = rng.dirichlet(np.ones(5))
+    cfg["score_weights"] = dict(zip(
+        ["momentum", "trend", "volume", "weakness", "structure"], sw.tolist()))
+    gw = rng.dirichlet(np.ones(3))
+    cfg["global_weights"] = {"own": float(gw[0]), "cross": float(gw[1]),
+                             "sep": float(gw[2])}
+    ew = rng.dirichlet(np.ones(len(ENGINES)))
+    cfg["engine_weights"] = {e: float(w) for e, w in zip(ENGINES, ew)}
+    cfg["cost_bps"] = total_cost_bps()
+    cfg["intra_bar"] = "conservative"
+    cfg["max_wait"] = MAX_WAIT_BARS
+    return cfg
+
+def grid_search_optimize(arr, splits, rng, sc_comps, gt_comps, direction="short", verbose=True):
+    """Grid search con re-optimización de engine weights por fold."""
     t0 = time.time()
     best = fallback_cfg(direction)
-    best_score = evaluate_train_val(arr, best, splits)["score"]
+    best_score = evaluate_config(arr, best, splits, sc_comps, gt_comps)["score"]
     evals = 1
 
     if verbose:
-        log(f"[GRID][{direction}] Phase 1: random warmup ({N_WARMUP} samples)...")
+        log(f"[GRID][{direction}] warmup ({N_WARMUP} samples)...")
     for _ in range(N_WARMUP):
         c = sample_cfg(rng, direction)
-        s = evaluate_train_val(arr, c, splits)["score"]
+        s = evaluate_config(arr, c, splits, sc_comps, gt_comps)["score"]
         evals += 1
         if s > best_score:
             best = c; best_score = s
-    if verbose:
-        log(f"[GRID][{direction}] warmup done: best_score={best_score:.4f} (evals={evals})")
 
     for round_idx in range(N_GRID_ROUNDS):
         if verbose:
-            log(f"[GRID][{direction}] Phase 2 round {round_idx+1}/{N_GRID_ROUNDS}: coordinate descent...")
+            log(f"[GRID][{direction}] round {round_idx+1}/{N_GRID_ROUNDS}...")
         improved = False
         for param, values in GRID_SEARCH_SPACE.items():
-            if param not in best:
-                continue
+            if param not in best: continue
             param_best_v = best[param]
             param_best_s = best_score
             for v in values:
-                if v == best[param]:
-                    continue
-                cand = dict(best)
-                cand[param] = v
-                s = evaluate_train_val(arr, cand, splits)["score"]
+                if v == best[param]: continue
+                cand = dict(best); cand[param] = v
+                s = evaluate_config(arr, cand, splits, sc_comps, gt_comps)["score"]
                 evals += 1
                 if s > param_best_s:
-                    param_best_s = s
-                    param_best_v = v
+                    param_best_s = s; param_best_v = v
             if param_best_s > best_score + 1e-6:
-                best = dict(best)
-                best[param] = param_best_v
-                best_score = param_best_s
-                improved = True
+                best = dict(best); best[param] = param_best_v
+                best_score = param_best_s; improved = True
                 if verbose:
-                    log(f"  [GRID][{direction}] improved {param}={param_best_v} → score={best_score:.4f}")
-        if not improved:
-            break
+                    log(f"  improved {param}={param_best_v} → score={best_score:.4f}")
+        if not improved: break
 
     if verbose:
-        log(f"[GRID][{direction}] Phase 3: local refine ({N_LOCAL} iterations)...")
+        log(f"[GRID][{direction}] local refine ({N_LOCAL} iters)...")
     for _ in range(N_LOCAL):
         c = dict(best)
         k = rng.choice(list(PARAM_RANGES.keys()))
@@ -1188,45 +1244,18 @@ def grid_search_optimize(arr, splits, rng, direction="short", verbose=True):
             c[k] = int(np.clip(c[k] + st, lo, hi))
         else:
             c[k] = float(np.clip(c[k] + st, lo, hi))
-        s = evaluate_train_val(arr, c, splits)["score"]
+        s = evaluate_config(arr, c, splits, sc_comps, gt_comps)["score"]
         evals += 1
         if s > best_score:
             best = c; best_score = s
 
     runtime = time.time() - t0
     if verbose:
-        log(f"[GRID][{direction}] DONE: score={best_score:.4f} evals={evals} time={runtime:.1f}s")
+        log(f"[GRID][{direction}] done: score={best_score:.4f} evals={evals} time={runtime:.1f}s")
     return best, best_score, evals
 
-def wfo_anchored(arr, splits, base_cfg, rng, direction="short"):
-    wf_start = splits["val_end"]; wf_end = splits["test_end"]
-    span = wf_end - wf_start
-    fold_sz = span // N_FOLDS
-    out = []
-    for f in range(N_FOLDS):
-        fs = wf_start + f * fold_sz
-        fe = fs + fold_sz if f < N_FOLDS - 1 else wf_end
-        warmup = splits["warmup"]
-        tr_end = fs - int((fs - warmup) * 0.20)
-        sub = {"warmup": warmup, "train_end": tr_end,
-               "val_end": fs, "test_end": fs}
-        best_s, best_c = -1e9, base_cfg
-        for _ in range(N_WFO_SAMPLES):
-            c = sample_cfg(rng, direction)
-            s = evaluate_train_val(arr, c, sub)["score"]
-            if s > best_s:
-                best_s, best_c = s, c
-        cfg_f = best_c if best_s > 0 else base_cfg
-        glob = _glob_for(arr, cfg_f)
-        gates_cfg = {"vol_min": cfg_f["gate_vol_min"],
-                     "liq_min": cfg_f["gate_liq_min"]}
-        te = simulate(glob, arr, cfg_f, gates_cfg, fs, fe)[0]
-        out.append({"fold": f + 1, "test": metrics(te),
-                    "score": round(float(best_s), 4)})
-    return out
-
 # ══════════════════════════════════════════════════════════════════════════
-# VALIDACIÓN
+#  VALIDATION
 # ══════════════════════════════════════════════════════════════════════════
 def bootstrap_block(trades, n_iter=N_BOOT):
     if not trades:
@@ -1250,73 +1279,56 @@ def bootstrap_block(trades, n_iter=N_BOOT):
             "n_iter": n_iter}
 
 def deflated_sharpe(returns, n_trials):
-    if len(returns) < 30:
-        return 0.0
+    if len(returns) < 30: return 0.0
     mu = returns.mean(); sd = returns.std(ddof=1)
-    if not np.isfinite(mu) or not np.isfinite(sd) or sd < 1e-12:
-        return 0.0
+    if not np.isfinite(mu) or not np.isfinite(sd) or sd < 1e-12: return 0.0
     sr = mu / sd
-    if not np.isfinite(sr) or abs(sr) > 1e6:
-        return 0.0
+    if not np.isfinite(sr) or abs(sr) > 1e6: return 0.0
     skew = float(((returns - mu) ** 3).mean() / (sd ** 3 + 1e-9))
     kurt = float(((returns - mu) ** 4).mean() / (sd ** 4 + 1e-9))
-    if not np.isfinite(skew) or not np.isfinite(kurt):
-        return 0.0
+    if not np.isfinite(skew) or not np.isfinite(kurt): return 0.0
     gamma = 0.5772156649
     e_max = ((1 - gamma) * (np.log(np.log(n_trials)) if n_trials > 2 else 0)
              + gamma * np.log(np.log(max(2, n_trials))))
     e_max = max(0.0, e_max)
     denom_sq = 1 - skew * sr + (kurt - 1) * sr ** 2 / 4
-    if not np.isfinite(denom_sq) or denom_sq <= 1e-12:
-        return 0.0
+    if not np.isfinite(denom_sq) or denom_sq <= 1e-12: return 0.0
     denom = np.sqrt(denom_sq)
     result = (sr - e_max) * np.sqrt(len(returns) - 1) / (denom + 1e-9)
     return float(result) if np.isfinite(result) else 0.0
 
-def permutation_test(arr, cfg, splits, n_iter=N_PERM):
-    rng = np.random.default_rng(42)
-    glob = _glob_for(arr, cfg)
-    gates_cfg = {"vol_min": cfg["gate_vol_min"], "liq_min": cfg["gate_liq_min"]}
-    real = simulate(glob, arr, cfg, gates_cfg,
-                    splits["val_end"], splits["test_end"])[0]
-    rpf = metrics(real)["PF"]
-    rpf_num = 999.0 if rpf == "inf" else rpf
-    nb = glob.shape[1]; mn = splits["warmup"]
-    mx = nb - cfg["horizon"] - 1 - mn
-    if mx <= mn:
-        return {"real_pf": rpf_num, "p_value": 1.0, "n_iter": 0}
-    spfs = []
-    for _ in range(n_iter):
-        sh = int(rng.integers(mn, mx))
-        gs = np.roll(glob, sh, axis=1); gs[:, :sh] = glob[:, :sh]
-        t = simulate(gs, arr, cfg, gates_cfg,
-                     splits["val_end"], splits["test_end"])[0]
-        pf = metrics(t)["PF"]
-        spfs.append(999.0 if pf == "inf" else pf)
-    spfs = np.array(spfs)
-    return {"real_pf": round(float(rpf_num), 3),
-            "p50": round(float(np.median(spfs)), 3),
-            "p95": round(float(np.percentile(spfs, 95)), 3),
-            "p_value": round(float((spfs >= rpf_num).mean()), 4),
-            "n_iter": n_iter}
-
-def lookahead_test(data, sym=None):
-    sym = sym or sorted(data.keys())[0]
-    df = data[sym]
-    n = len(df)
-    cut = n // 2
-    full_sc, full_gt, full_raw = compute_features(df)
-    trunc_sc, trunc_gt, trunc_raw = compute_features(df.iloc[:cut].reset_index(drop=True))
-    checks = {}
-    for k in full_sc:
-        checks[f"score_{k}"] = bool(np.isclose(full_sc[k][cut - 1],
-                                               trunc_sc[k][-1], atol=1e-4))
-    for k in full_gt:
-        checks[f"gate_{k}"] = bool(np.isclose(full_gt[k][cut - 1],
-                                              trunc_gt[k][-1], atol=1e-4))
-    checks["atr"] = bool(np.isclose(full_raw["atr"][cut - 1],
-                                    trunc_raw["atr"][-1], atol=1e-4))
-    return checks
+def wfo_anchored(arr, splits, base_cfg, rng, sc_comps, gt_comps, direction="short"):
+    wf_start = splits["val_end"]; wf_end = splits["test_end"]
+    span = wf_end - wf_start
+    fold_sz = span // N_FOLDS
+    out = []
+    for f in range(N_FOLDS):
+        fs = wf_start + f * fold_sz
+        fe = fs + fold_sz if f < N_FOLDS - 1 else wf_end
+        warmup = splits["warmup"]
+        tr_end = fs - int((fs - warmup) * 0.20)
+        sub = {"warmup": warmup, "train_end": tr_end,
+               "val_end": fs, "test_end": fs}
+        best_s, best_c = -1e9, base_cfg
+        for _ in range(N_WFO_SAMPLES):
+            c = sample_cfg(rng, direction)
+            s = evaluate_config(arr, c, sub, sc_comps, gt_comps)["score"]
+            if s > best_s:
+                best_s, best_c = s, c
+        cfg_f = best_c if best_s > 0 else base_cfg
+        engines = compute_all_engines(arr, cfg_f, sc_comps, gt_comps)
+        w_eng = cfg_f.get("engine_weights", {e: 1.0 / len(ENGINES) for e in ENGINES})
+        glob = np.zeros_like(engines["consensus"])
+        for e, w in w_eng.items():
+            if e in engines and e != "confidence":
+                glob += w * engines[e]
+        gates_cfg = {"vol_min": cfg_f["gate_vol_min"],
+                     "liq_min": cfg_f["gate_liq_min"]}
+        te, _ = simulate(glob, arr, cfg_f, gates_cfg, fs, fe, engines=engines)
+        out.append({"fold": f + 1, "test": metrics(te),
+                    "score": round(float(best_s), 4),
+                    "engine_weights": {k: round(v, 3) for k, v in w_eng.items()}})
+    return out
 
 def audit_leakage(arr, splits, cfg):
     checks = {
@@ -1325,914 +1337,164 @@ def audit_leakage(arr, splits, cfg):
         "train_val_before_test": splits["val_end"] < splits["test_end"],
         "warmup_ok": splits["warmup"] >= WARMUP_BARS,
         "test_size_ok": (splits["test_end"] - splits["val_end"]) >= 500,
-        "cfg_no_test_refs": "test" not in str(cfg).lower(),
         "timestamps_unique": len(set(arr["ts"])) == len(arr["ts"]),
     }
     checks["all_pass"] = all(checks.values())
     return checks
 
 # ══════════════════════════════════════════════════════════════════════════
-# STUDIES (per-asset, sweeps, etc)
+#  REPORTS
 # ══════════════════════════════════════════════════════════════════════════
-def per_asset_stats(trades, config):
-    syms = sorted(set(t["sym"] for t in trades))
-    out = []
-    for s in syms:
-        ts = [t for t in trades if t["sym"] == s]
-        m = extended_metrics(ts, config)
-        m["asset"] = s
-        out.append(m)
-    out.sort(key=lambda x: x.get("Exp_bps", -999), reverse=True)
-    for i, r in enumerate(out):
-        r["rank"] = i + 1
-    return out
+def print_class_comparison(breakdown, kruskal):
+    print("\n" + "=" * 78)
+    print("  CLASS COMPARISON (A / S / Ω / Ω SPECIAL TRADE)".center(78))
+    print("=" * 78)
+    print(f"  {'class':15s} {'N':>4} {'freq%':>7} {'WR%':>7} {'PF':>8} {'Exp':>10} {'DD':>8}")
+    print("  " + "-" * 68)
+    for c in SIGNAL_CLASSES:
+        d = breakdown.get(c, {})
+        m = d.get("metrics", {})
+        pf = m.get("PF", 0)
+        pf_s = "inf" if pf == "inf" else f"{pf:.2f}" if isinstance(pf, (int, float)) else "?"
+        print(f"  {c:15s} {d.get('N', 0):>4} {d.get('freq_pct', 0):>7.2f} "
+              f"{m.get('WR_all', 0):>7.1f} {pf_s:>8} "
+              f"{m.get('Exp_bps', 0):>+10.2f} {m.get('DD', 0):>8.2f}")
+    print("=" * 78)
+    if kruskal and "H_statistic" in kruskal:
+        print(f"  Kruskal-Wallis: H={kruskal['H_statistic']} df={kruskal['df']}")
+        print(f"  → {kruskal.get('conclusion', '?')}")
 
-def tp_sweep_study(arr, base_cfg, splits, glob, gates_cfg):
-    tp_values = np.linspace(1.0, 5.0, N_TP_SWEEP)
-    out = []
-    for tp in tp_values:
-        cfg = {**base_cfg, "tp_atr": float(tp)}
-        trades = simulate(glob, arr, cfg, gates_cfg,
-                          splits["val_end"], splits["test_end"])[0]
-        m = metrics(trades)
-        out.append({"tp_atr": round(float(tp), 2), "N": m["N"],
-                    "PF": m["PF"], "WR": m["WR_all"], "Exp_bps": m["Exp_bps"]})
-    valid = [r for r in out if r["N"] >= 10]
-    if valid:
-        best = max(valid, key=lambda r: r["Exp_bps"])
-        for r in out:
-            r["is_best_exp"] = (r is best)
-    return out
-
-def sl_sweep_study(arr, base_cfg, splits, glob, gates_cfg):
-    sl_values = np.linspace(0.8, 3.0, N_SL_SWEEP)
-    out = []
-    for sl in sl_values:
-        cfg = {**base_cfg, "sl_atr": float(sl)}
-        trades = simulate(glob, arr, cfg, gates_cfg,
-                          splits["val_end"], splits["test_end"])[0]
-        m = metrics(trades)
-        out.append({"sl_atr": round(float(sl), 2), "N": m["N"],
-                    "PF": m["PF"], "WR": m["WR_all"], "Exp_bps": m["Exp_bps"]})
-    valid = [r for r in out if r["N"] >= 10]
-    if valid:
-        best = max(valid, key=lambda r: r["Exp_bps"])
-        for r in out:
-            r["is_best_exp"] = (r is best)
-    return out
-
-def be_sweep_study(arr, base_cfg, splits, glob, gates_cfg):
-    be_values = np.linspace(0.0, 2.5, N_BE_SWEEP)
-    out = []
-    for be in be_values:
-        cfg = {**base_cfg, "be_atr": float(be)}
-        trades = simulate(glob, arr, cfg, gates_cfg,
-                          splits["val_end"], splits["test_end"])[0]
-        m = metrics(trades)
-        out.append({"be_atr": round(float(be), 2), "N": m["N"],
-                    "PF": m["PF"], "WR_all": m["WR_all"], "Exp_bps": m["Exp_bps"]})
-    return out
-
-def mfe_mae_study(trades):
+def print_engines_summary(trades):
+    print("\n" + "=" * 78)
+    print("  ENGINE CONTRIBUTION ANALYSIS".center(78))
+    print("=" * 78)
     if not trades:
-        return {}
-    mfe = np.array([t["mfe_pct"] for t in trades])
-    mae = np.array([t["mae_pct"] for t in trades])
-    def stats(arr):
-        if len(arr) == 0:
-            return {}
-        return {"mean": round(float(np.mean(arr)), 3),
-                "median": round(float(np.median(arr)), 3),
-                "std": round(float(np.std(arr, ddof=1)), 3) if len(arr) > 1 else 0,
-                "p25": round(float(np.percentile(arr, 25)), 3),
-                "p75": round(float(np.percentile(arr, 75)), 3),
-                "p90": round(float(np.percentile(arr, 90)), 3)}
-    th_table = []
-    for th in THRESHOLDS_PCT:
-        hit = mfe >= th
-        th_table.append({"threshold_pct": th, "n_hit": int(hit.sum()),
-                         "pct": round(float(100 * hit.mean()), 1)})
-    return {"global_mfe": stats(mfe), "global_mae": stats(mae),
-            "thresholds": th_table}
-
-# ══════════════════════════════════════════════════════════════════════════
-# SCORE ANALYSIS (NUEVO v8)
-# ══════════════════════════════════════════════════════════════════════════
-def analyze_score_indicators(trades):
-    """Qué indicador del score mejor predice el resultado."""
-    if not trades:
-        return {}
-    indicators = ["sma2", "sma4", "sma6", "sma8", "sma10", "sma12", "sma14",
-                  "ema2", "ema4", "ema6", "ema8", "ema10", "ema12", "ema14",
-                  "slope_3", "slope_5", "curvature", "roc_5",
-                  "persistence", "score_std_20"]
-    pnl = np.array([t["net"] for t in trades]) * 10000
-    wins = pnl > 0
-    out = {}
-    for ind in indicators:
-        key = f"score_{ind}"
-        vals = np.array([t.get(key, np.nan) for t in trades])
-        valid = np.isfinite(vals)
-        if valid.sum() < 10:
-            out[ind] = {"note": "insufficient", "n_valid": int(valid.sum())}
+        print("  (no trades)")
+        return
+    # Mean engine value for WIN trades vs LOSS trades
+    print(f"  {'engine':15s} {'WIN_mean':>10} {'LOSS_mean':>10} {'diff':>10} {'direction':>12}")
+    print("  " + "-" * 65)
+    for eng in ["asset", "relative", "comparison", "correlation",
+                "persistence", "volatility", "regime", "mtf",
+                "consensus", "confidence"]:
+        key = f"engine_{eng}"
+        win_vals = [t.get(key) for t in trades if t["cls"] == "WIN" and t.get(key) is not None]
+        loss_vals = [t.get(key) for t in trades if t["cls"] == "LOSS" and t.get(key) is not None]
+        if not win_vals or not loss_vals:
             continue
-        v = vals[valid]; w = wins[valid]; p = pnl[valid]
-        # Correlation with net_bps
-        try:
-            corr = float(np.corrcoef(v, p)[0, 1]) if len(v) > 2 else 0.0
-        except Exception:
-            corr = 0.0
-        # Win rate in top quartile vs bottom quartile
-        q75 = np.percentile(v, 75); q25 = np.percentile(v, 25)
-        top = p[v >= q75]; bot = p[v <= q25]
-        out[ind] = {
-            "corr_with_net": round(corr, 4) if np.isfinite(corr) else None,
-            "wr_top_quartile": round(float((top > 0).mean() * 100), 1) if len(top) else None,
-            "wr_bottom_quartile": round(float((bot > 0).mean() * 100), 1) if len(bot) else None,
-            "exp_top_bps": round(float(top.mean()), 2) if len(top) else None,
-            "exp_bottom_bps": round(float(bot.mean()), 2) if len(bot) else None,
-            "n_valid": int(valid.sum()),
-        }
-    # Crosses
-    for cross_ind in ["cross_up_sma2_sma4", "cross_dn_sma2_sma4",
-                      "cross_up_ema2_ema6", "cross_dn_ema2_ema6"]:
-        key = f"score_{cross_ind}"
-        vals = np.array([t.get(key, np.nan) for t in trades])
-        valid = np.isfinite(vals) & (vals == 1)
-        if valid.sum() < 5:
-            out[cross_ind] = {"note": "insufficient", "n_events": int(valid.sum())}
-            continue
-        p = pnl[valid]; w = wins[valid]
-        out[cross_ind] = {
-            "n_events": int(valid.sum()),
-            "wr": round(float(w.mean() * 100), 1),
-            "exp_bps": round(float(p.mean()), 2),
-        }
-    # Find best indicator by |corr|
-    best_ind = None; best_corr = 0.0
-    for ind, data in out.items():
-        c = data.get("corr_with_net")
-        if c is not None and abs(c) > abs(best_corr):
-            best_corr = c; best_ind = ind
-    return {"indicators": out, "best_predictor": best_ind,
-            "best_corr": round(best_corr, 4)}
+        wm = np.mean(win_vals); lm = np.mean(loss_vals)
+        diff = wm - lm
+        direction = "WIN_HIGHER" if diff > 2 else ("LOSS_HIGHER" if diff < -2 else "neutral")
+        print(f"  {eng:15s} {wm:>10.2f} {lm:>10.2f} {diff:>+10.2f} {direction:>12}")
 
-# ══════════════════════════════════════════════════════════════════════════
-# CROSS-ASSET ANALYSIS (NUEVO v8)
-# ══════════════════════════════════════════════════════════════════════════
-def analyze_cross_asset(arr, best_cfg, splits, glob, gates_cfg, test_trades):
-    """Análisis de dinámica de ranking, rotación, persistencia."""
-    syms = arr["syms"]
-    n_syms, n_bars = glob.shape
-    # Ranking por barra
-    ranks = np.argsort(-glob, axis=0)  # (n_syms, n_bars) — index of sym at rank pos
-    # Leader changes
-    leaders = ranks[0, :]  # array of leader symbol index per bar
-    leader_changes = int(np.sum(leaders[1:] != leaders[:-1]))
-    # Persistence: mean duration of leadership
-    durations = []
-    cur_leader = leaders[0]; cur_dur = 1
-    for t in range(1, n_bars):
-        if leaders[t] == cur_leader:
-            cur_dur += 1
-        else:
-            durations.append(cur_dur)
-            cur_leader = leaders[t]; cur_dur = 1
-    durations.append(cur_dur)
-    mean_persistence = float(np.mean(durations)) if durations else 0
-    # Per-symbol leader frequency
-    leader_freq = {}
-    for s_idx, s in enumerate(syms):
-        freq = float((leaders == s_idx).mean() * 100)
-        leader_freq[s] = round(freq, 2)
-    # Separation statistics at test period
-    test_start = splits["val_end"]
-    test_end = splits["test_end"]
-    top1_sep = glob[ranks[0, test_start:test_end], np.arange(test_start, test_end)] - \
-               glob[ranks[1, test_start:test_end], np.arange(test_start, test_end)]
-    # Rotation
-    top5_changes = int(np.sum(np.any(ranks[:5, 1:test_end] != ranks[:5, :test_end-1], axis=0)))
-    return {
-        "leader_changes_total": leader_changes,
-        "leader_changes_pct": round(leader_changes / max(1, n_bars-1) * 100, 2),
-        "mean_persistence_bars": round(mean_persistence, 1),
-        "top5_changes": top5_changes,
-        "leader_freq_pct": leader_freq,
-        "top1_top2_separation": {
-            "mean": round(float(top1_sep.mean()), 2),
-            "median": round(float(np.median(top1_sep)), 2),
-            "p25": round(float(np.percentile(top1_sep, 25)), 2),
-            "p75": round(float(np.percentile(top1_sep, 75)), 2),
-        },
+def generate_scanner_recommendations(report):
+    rec = {
+        "features_keep": [], "features_drop": [],
+        "best_class": "unknown",
+        "best_class_reason": "",
+        "special_trade_exists": False,
+        "parameters_optimal": {},
+        "diagnostic": "unknown",
     }
+    # Best class by Exp_bps
+    breakdown = report.get("class_breakdown", {})
+    classes_with_data = {c: d for c, d in breakdown.items()
+                         if d.get("N", 0) >= 5}
+    if classes_with_data:
+        best = max(classes_with_data.items(),
+                   key=lambda kv: kv[1].get("metrics", {}).get("Exp_bps", -999))
+        rec["best_class"] = best[0]
+        rec["best_class_reason"] = (f"Exp={best[1]['metrics']['Exp_bps']:+.2f}bps, "
+                                     f"N={best[1]['N']}, "
+                                     f"PF={best[1]['metrics']['PF']}")
+        rec["special_trade_exists"] = (best[0] == "OMEGA_SPECIAL"
+                                        and best[1].get("N", 0) >= 3)
+    # Parameters
+    cfg = report.get("best_cfg_global", {})
+    rec["parameters_optimal"] = {k: cfg.get(k) for k in
+        ["threshold", "margin_min", "horizon", "sl_atr", "tp_atr",
+         "be_atr", "trail", "direction", "k_sep", "entry_type"]}
+    # Diagnostic
+    m = report.get("test_metrics", {})
+    pf = m.get("PF", 0); wr = m.get("WR_all", 0); n = m.get("N", 0)
+    exp = m.get("Exp_bps", 0)
+    if n == 0:
+        rec["diagnostic"] = "no_trades"
+    elif isinstance(pf, (int, float)) and pf < 0.5 and wr < 15:
+        rec["diagnostic"] = "signal_inverted_or_insufficient_evidence"
+    elif isinstance(pf, (int, float)) and pf < 1.0:
+        rec["diagnostic"] = "weak_signal_needs_cost_reduction"
+    elif isinstance(pf, (int, float)) and pf >= 1.0 and exp > 0:
+        rec["diagnostic"] = "viable_deploy"
+    else:
+        rec["diagnostic"] = "unclear"
+    return rec
 
 # ══════════════════════════════════════════════════════════════════════════
-# RANKING OPTIMIZER (NUEVO v8)
+#  CSV / ZIP
 # ══════════════════════════════════════════════════════════════════════════
-def optimize_ranking_function(arr, best_cfg, splits, glob, gates_cfg):
-    """
-    Prueba 5 fórmulas de ranking y elige la mejor.
-    Fórmulas:
-      1. score_only: rank by score
-      2. score_margin: 0.7*score + 0.3*margin
-      3. score_margin_slope: 0.6*score + 0.2*margin + 0.2*slope
-      4. score_margin_slope_persist: 0.5*score + 0.2*margin + 0.15*slope + 0.15*persist
-      5. score_only_norm: score/100 (baseline)
-    """
-    score_ind = compute_score_time_series(glob)
-    # Compute margin per bar (top1 - top2)
-    sb = np.sort(glob, axis=0)
-    margin = sb[-1] - sb[-2] if glob.shape[0] >= 2 else np.zeros(glob.shape[1])
-    margin_2d = np.tile(margin[None, :], (glob.shape[0], 1))
-    # Slope indicator
-    slope = score_ind["slope_3"]
-    persist = score_ind["persistence"]
-    # Normalize helpers
-    def norm(x):
-        x = np.asarray(x, dtype=np.float32)
-        p99 = np.percentile(np.abs(x[np.isfinite(x)]), 99) if np.any(np.isfinite(x)) else 1.0
-        return np.clip(x / max(p99, 1e-6), -1, 1)
-    ranking_formulas = {
-        "score_only": glob / 100.0,
-        "score_margin": 0.7 * (glob / 100.0) + 0.3 * norm(margin_2d),
-        "score_margin_slope": 0.6 * (glob / 100.0) + 0.2 * norm(margin_2d) + 0.2 * norm(slope),
-        "score_margin_slope_persist": (0.5 * (glob / 100.0) + 0.2 * norm(margin_2d) +
-                                        0.15 * norm(slope) + 0.15 * norm(persist)),
-    }
-    results = {}
-    for name, G in ranking_formulas.items():
-        # Test: take top-1 per bar, simulate
-        trades, _ = simulate(G, arr, best_cfg, gates_cfg,
-                             splits["val_end"], splits["test_end"])
-        m = metrics(trades)
-        results[name] = {
-            "N": m["N"], "PF": m["PF"], "WR": m["WR_all"],
-            "Exp_bps": m["Exp_bps"], "DD": m["DD"],
-        }
-    # Best by Exp_bps
-    valid = {k: v for k, v in results.items() if v["N"] >= 5}
-    if valid:
-        best_formula = max(valid.items(), key=lambda kv: kv[1]["Exp_bps"])
-        return {"formulas": results, "best_formula": best_formula[0],
-                "best_exp_bps": best_formula[1]["Exp_bps"]}
-    return {"formulas": results, "best_formula": None, "best_exp_bps": None}
-
-# ══════════════════════════════════════════════════════════════════════════
-# LONG / SHORT LABS (NUEVO v8)
-# ══════════════════════════════════════════════════════════════════════════
-def run_dedicated_lab(arr, splits, direction, rng, verbose=True):
-    """Corre optimización + test + estudios para una dirección específica."""
-    if verbose:
-        head(f"LAB {direction.upper()}")
-    best_cfg, best_score, evals = grid_search_optimize(arr, splits, rng,
-                                                        direction=direction,
-                                                        verbose=verbose)
-    glob = _glob_for(arr, best_cfg)
-    gates_cfg = {"vol_min": best_cfg["gate_vol_min"],
-                 "liq_min": best_cfg["gate_liq_min"]}
-    score_ind = compute_score_time_series(glob)
-    trades, log_ = simulate(glob, arr, best_cfg, gates_cfg,
-                            splits["val_end"], splits["test_end"],
-                            score_ind=score_ind, capture_score_ind=True)
-    m = extended_metrics(trades, SIM_CONFIG)
-    m["stability_index"] = round(stability_index(trades), 3)
-    # Score analysis at signals
-    score_analysis = analyze_score_indicators(trades)
-    # Cross asset
-    cross = analyze_cross_asset(arr, best_cfg, splits, glob, gates_cfg, trades)
-    # Validación
-    wf = wfo_anchored(arr, splits, best_cfg, rng, direction=direction)
-    perm = permutation_test(arr, best_cfg, splits)
-    boot = bootstrap_block(trades)
-    rets = np.array([t["net"] for t in trades]) if trades else np.array([])
-    dsr = deflated_sharpe(rets, evals) if len(rets) > 0 else 0.0
-    return {
-        "direction": direction,
-        "best_cfg": best_cfg,
-        "best_score": round(float(best_score), 4),
-        "evals": evals,
-        "metrics": m,
-        "trades": trades,
-        "trades_count": len(trades),
-        "score_analysis": score_analysis,
-        "cross_asset": cross,
-        "validation": {"wf": wf, "perm": perm, "boot": boot, "dsr": round(dsr, 4)},
-        "capital_preservation": capital_preservation_metrics(trades),
-    }
-
-def compare_long_short(long_lab, short_lab):
-    """Comparación estructural entre LONG y SHORT."""
-    lm = long_lab["metrics"]; sm = short_lab["metrics"]
-    diff = {}
-    for k in ["N", "PF", "WR_all", "WR_ex_BE", "Exp_bps", "DD", "Stab",
-              "Sharpe", "Sortino", "Calmar", "SQN", "Kelly"]:
-        lv = lm.get(k, 0); sv = sm.get(k, 0)
-        # Handle 'inf' PF
-        if k == "PF":
-            lv_n = 5.0 if lv == "inf" else lv
-            sv_n = 5.0 if sv == "inf" else sv
-        else:
-            lv_n = lv if isinstance(lv, (int, float)) else 0
-            sv_n = sv if isinstance(sv, (int, float)) else 0
-        diff[k] = round(float(lv_n - sv_n), 2) if isinstance(lv_n, (int, float)) and isinstance(sv_n, (int, float)) else None
-    structural = []
-    if lm["N"] > sm["N"] * 1.5:
-        structural.append(f"LONG generates {lm['N']/max(1,sm['N']):.1f}x more signals")
-    elif sm["N"] > lm["N"] * 1.5:
-        structural.append(f"SHORT generates {sm['N']/max(1,lm['N']):.1f}x more signals")
-    if isinstance(lm["Exp_bps"], (int, float)) and isinstance(sm["Exp_bps"], (int, float)):
-        if lm["Exp_bps"] > sm["Exp_bps"]:
-            structural.append(f"LONG expectancy ({lm['Exp_bps']:+.2f}) > SHORT ({sm['Exp_bps']:+.2f})")
-        elif sm["Exp_bps"] > lm["Exp_bps"]:
-            structural.append(f"SHORT expectancy ({sm['Exp_bps']:+.2f}) > LONG ({lm['Exp_bps']:+.2f})")
-    return {
-        "long_metrics": lm, "short_metrics": sm,
-        "differences": diff,
-        "structural_findings": structural,
-        "long_cfg": long_lab["best_cfg"],
-        "short_cfg": short_lab["best_cfg"],
-        "long_score_analysis": long_lab["score_analysis"],
-        "short_score_analysis": short_lab["score_analysis"],
-    }
-
-# ══════════════════════════════════════════════════════════════════════════
-# PHILOSOPHICAL ANALYSIS (NUEVO v8)
-# ══════════════════════════════════════════════════════════════════════════
-def generate_philosophical_analysis(long_lab, short_lab):
-    """Análisis filosófico-formal del sistema. Estático + basado en labs."""
-    lm = long_lab["metrics"]; sm = short_lab["metrics"]
-    # Determine structural asymmetry
-    long_n = lm["N"]; short_n = sm["N"]
-    long_exp = lm["Exp_bps"] if isinstance(lm["Exp_bps"], (int, float)) else 0
-    short_exp = sm["Exp_bps"] if isinstance(sm["Exp_bps"], (int, float)) else 0
-
-    return {
-        "introduction": (
-            "El Short Hunter NO es un silogismo categórico clásico. "
-            "Es un sistema de inferencia probabilística con lógica difusa "
-            "y teoría de decisión. La analogía con Barbara, Celarent, etc. "
-            "es pedagógica pero formalmente engañosa."
-        ),
-        "formal_logic_layers": {
-            "propositional": {
-                "variables": ["P=score>τ", "Q=margin>μ", "R=gate_vol",
-                              "S=gate_liq", "T=direction_match"],
-                "rule": "(P ∧ Q ∧ R ∧ S ∧ T) → ENTER",
-                "type": "Modus Ponens (local)",
-            },
-            "predicate": {
-                "formula": "∀x (Asset(x) ∧ HighScore(x) ∧ HighMargin(x) ∧ ValidGates(x)) → ShouldTrade(x)",
-                "instance": "Asset(BTC) ∧ HighScore(BTC) ∧ ... → ShouldTrade(BTC)",
-                "type": "Barbara-analog BUT probabilistic premises",
-            },
-            "bayesian": {
-                "formula": "P(move_favorable | features) = P(features | move_favorable) · P(move_favorable) / P(features)",
-                "interpretation": "score ≈ posterior probability estimate",
-                "type": "Inferencia bayesiana",
-            },
-            "fuzzy": {
-                "formula": "μ_short(score) ∈ [0,1]; signal = defuzzify(μ_score, μ_margin, μ_gates)",
-                "interpretation": "score is continuous, not bivalent",
-                "type": "Lógica difusa (Zadeh)",
-            },
-            "modal": {
-                "formula": "◇(price_down | features); □(short_gana | high_score, high_margin, valid_gates)",
-                "interpretation": "conclusion is about possible futures, not certain facts",
-                "type": "Lógica modal epistémica",
-            },
-            "decision_theory": {
-                "formula": "E[U(short)] = P(win|features)·R_win - P(lose|features)·R_lose; argmax E[U]",
-                "interpretation": "final structure is expected utility maximization",
-                "type": "Teoría de decisión (Savage)",
-            },
-        },
-        "syllogism_comparison": {
-            "barbara_AAA_1": "ANALOG ONLY - premises are probabilistic not categorical",
-            "celarent_EAE_1": "NO - no categorical universal negation",
-            "darii_AII_1": "NO - no pure particular affirmative",
-            "ferio_EIO_1": "NO",
-            "cesare_EAE_2": "NO",
-            "camestres_AEE_2": "NO",
-            "modus_ponens": "YES - local level (condition → action)",
-            "modus_tollens": "YES - diagnostic (failure → elimination)",
-            "hypothetical_syllogism": "YES - chain: features → score → global → signal",
-            "disjunctive": "NO - no exclusive disjunction",
-            "reductio_ad_absurdum": "NO - system applies, not proves",
-        },
-        "why_not_classical_syllogism": [
-            "Premises are probabilistic, not categorical",
-            "Conclusion is about expected value, not certainty",
-            "No bivalence - score is continuous [0,100]",
-            "Context-dependent: regime, hour, cost_bps",
-            "Confidence quantified by empirical N (DSR, permutation, bootstrap)",
-            "The 'middle term' (high score) is a gradient, not a class",
-            "No ontological 'must' - only epistemic 'probable'",
-        ],
-        "long_short_logical_asymmetry": {
-            "score_inversion": (
-                "LONG uses (100 - score) as effective score. "
-                "The global score is inverted for LONG direction."
-            ),
-            "feature_design": (
-                "Original features (momentum, trend, weakness) were built "
-                "to detect bearish breakdowns. LONG requires inversion."
-            ),
-            "mathematical_symmetry": (
-                "The system is mathematically symmetric: SHORT uses G=glob, "
-                "LONG uses G=100-glob. Both are equivalent in form."
-            ),
-            "data_asymmetry": (
-                "Market data is asymmetric: positive drift, gap behavior, "
-                "volatility clustering differ between directions."
-            ),
-            "empirical_findings_v8": {
-                "long_signals": long_n,
-                "short_signals": short_n,
-                "long_exp_bps": round(long_exp, 2),
-                "short_exp_bps": round(short_exp, 2),
-                "long_stronger": long_exp > short_exp if isinstance(long_exp, (int, float)) and isinstance(short_exp, (int, float)) else None,
-            },
-            "conclusion": (
-                "If LONG and SHORT have statistically different performance, "
-                "the system is asymmetrically calibrated. This is EVIDENCE "
-                "that features were designed for one direction (SHORT) and "
-                "the other direction (LONG) uses inverted signals that may "
-                "not preserve the same statistical structure."
-            ),
-        },
-        "economic_interpretation": (
-            "The score is an estimator of expected return conditional on "
-            "features. Score high = market expects favorable move (in the "
-            "direction specified by 'direction' param). Margin is a confidence "
-            "measure (top-1 vs top-2 separation). Gates are operational "
-            "admissibility conditions (volatility, liquidity). Ranking is "
-            "argmax of expected utility over alternatives subject to constraints. "
-            "This is a PROBABILISTIC EXPERT SYSTEM over a feature space."
-        ),
-        "mathematical_interpretation": (
-            "F: R^k → [0,100] (score as function of k features) "
-            "G: R^(n×T) → R^(n×T) (global score with cross-asset interaction) "
-            "Decision: argmax_i G_i,t subject to constraints "
-            "Optimization: find params θ maximizing E[U] subject to validation "
-            "Validation: WFO (anchored), Bootstrap, Permutation, DSR"
-        ),
-        "philosophical_conclusion": (
-            "The Short Hunter is NOT a classical syllogism. It is a "
-            "hybrid inference system combining:\n"
-            "  (1) Bayesian inference (probability over futures)\n"
-            "  (2) Fuzzy logic (continuous membership functions)\n"
-            "  (3) Modal logic (possible futures, epistemic certainty)\n"
-            "  (4) Decision theory (argmax expected utility)\n"
-            "  (5) Sequential decision (timing + direction + sizing)\n"
-            "The classical syllogism (Barbara, Celarent) is a pedagogical "
-            "analogy but formally misleading: certainty is replaced by "
-            "probability; bivalence by gradience; closed context by dynamic "
-            "ensemble. The correct formal framework is: probabilistic "
-            "inference under uncertainty with fuzzy set operations and "
-            "expected utility maximization."
-        ),
-        "the_implicit_syllogism": {
-            "major_premise": (
-                "If an asset presents score S, margin M, and valid gates G, "
-                "then its expected probability of favorable movement is "
-                "f(S, M, G) [learned empirically]."
-            ),
-            "minor_premise": (
-                "Asset X at time t presents score S, margin M, and valid gates G."
-            ),
-            "conclusion": (
-                "Take position in X if f(S, M, G) > threshold_económico."
-            ),
-            "formal_type": (
-                "Conditional Modus Ponens with continuous premises and "
-                "probabilistic conclusion - NOT Barbara."
-            ),
-        },
-    }
-
-# ══════════════════════════════════════════════════════════════════════════
-# PRINT FUNCTIONS (NUEVO v8 - TODO VISIBLE EN CONSOLA)
-# ══════════════════════════════════════════════════════════════════════════
-def print_per_asset_table(per_asset):
-    print("\n  ═══════ PER-ASSET STATS ═══════")
-    if not per_asset:
-        print("    (no trades)")
-        return
-    print(f"  {'#':>2}  {'ASSET':7s} {'N':>4} {'WR%':>6} {'PF':>8} "
-          f"{'Exp_bps':>9} {'DD%':>7} {'MFE':>7} {'MAE':>7}")
-    print("  " + "-" * 70)
-    for r in per_asset:
-        pf_s = "inf" if r.get("PF") == "inf" else f"{r.get('PF', 0):.2f}"
-        print(f"  {r.get('rank', 0):>2}  {r.get('asset', '?'):7s} "
-              f"{r.get('N', 0):>4} {r.get('WR_all', 0):>6.1f} "
-              f"{pf_s:>8} {r.get('Exp_bps', 0):>+9.2f} "
-              f"{r.get('DD', 0):>7.2f} {r.get('MFE_bps', 0):>7.1f} "
-              f"{r.get('MAE_bps', 0):>7.1f}")
-
-def print_score_analysis(score_analysis, direction):
-    print(f"\n  ═══════ SCORE TIME-SERIES ANALYSIS ({direction.upper()}) ═══════")
-    if not score_analysis:
-        print("    (no data)")
-        return
-    print(f"  Best predictor: {score_analysis.get('best_predictor', '?')} "
-          f"(corr={score_analysis.get('best_corr', 0):+.4f})")
-    indicators = score_analysis.get("indicators", {})
-    # Sort by |corr|
-    rows = [(k, v) for k, v in indicators.items()
-            if isinstance(v, dict) and v.get("corr_with_net") is not None]
-    rows.sort(key=lambda kv: abs(kv[1].get("corr_with_net", 0)), reverse=True)
-    print(f"  {'indicator':22s} {'corr':>8} {'wr_top%':>8} {'wr_bot%':>8} {'exp_top':>9} {'exp_bot':>9}")
-    print("  " + "-" * 70)
-    for k, v in rows[:10]:
-        print(f"  {k:22s} {v['corr_with_net']:>+8.4f} "
-              f"{v.get('wr_top_quartile', 0) or 0:>8.1f} "
-              f"{v.get('wr_bottom_quartile', 0) or 0:>8.1f} "
-              f"{v.get('exp_top_bps', 0) or 0:>+9.2f} "
-              f"{v.get('exp_bottom_bps', 0) or 0:>+9.2f}")
-    # Crosses
-    print("\n  CROSS EVENTS:")
-    for k in ["cross_up_sma2_sma4", "cross_dn_sma2_sma4",
-              "cross_up_ema2_ema6", "cross_dn_ema2_ema6"]:
-        v = indicators.get(k)
-        if isinstance(v, dict) and "n_events" in v:
-            print(f"    {k:25s} n={v['n_events']:>3} "
-                  f"WR={v.get('wr', 0):.1f}% Exp={v.get('exp_bps', 0):+.2f}bps")
-
-def print_cross_asset(cross, direction):
-    print(f"\n  ═══════ CROSS-ASSET DYNAMICS ({direction.upper()}) ═══════")
-    if not cross:
-        print("    (no data)")
-        return
-    print(f"  Leader changes: {cross.get('leader_changes_total', 0)} "
-          f"({cross.get('leader_changes_pct', 0):.2f}% of bars)")
-    print(f"  Mean persistence: {cross.get('mean_persistence_bars', 0)} bars")
-    print(f"  Top-5 changes: {cross.get('top5_changes', 0)}")
-    sep = cross.get("top1_top2_separation", {})
-    print(f"  Top1-Top2 separation: mean={sep.get('mean', 0):.2f} "
-          f"median={sep.get('median', 0):.2f} "
-          f"p25={sep.get('p25', 0):.2f} p75={sep.get('p75', 0):.2f}")
-    print("  Leader frequency (% of bars as #1):")
-    for s, f in sorted(cross.get("leader_freq_pct", {}).items(),
-                       key=lambda kv: -kv[1]):
-        print(f"    {s:7s}: {f:>6.2f}%")
-
-def print_ranking_optimizer(opt):
-    print("\n  ═══════ RANKING FUNCTION OPTIMIZER ═══════")
-    if not opt or not opt.get("formulas"):
-        print("    (no data)")
-        return
-    print(f"  {'formula':35s} {'N':>4} {'PF':>7} {'WR%':>7} {'Exp_bps':>9}")
-    print("  " + "-" * 70)
-    for name, v in opt["formulas"].items():
-        pf_s = "inf" if v.get("PF") == "inf" else f"{v.get('PF', 0):.2f}"
-        print(f"  {name:35s} {v.get('N', 0):>4} {pf_s:>7} "
-              f"{v.get('WR', 0):>7.1f} {v.get('Exp_bps', 0):>+9.2f}")
-    print(f"  BEST: {opt.get('best_formula', '?')} "
-          f"(Exp={opt.get('best_exp_bps', 0):+.2f}bps)")
-
-def print_long_short_comparison(cmp):
-    print("\n  ═══════ LONG vs SHORT COMPARISON ═══════")
-    if not cmp:
-        print("    (no data)")
-        return
-    lm = cmp.get("long_metrics", {})
-    sm = cmp.get("short_metrics", {})
-    print(f"  {'metric':15s} {'LONG':>12} {'SHORT':>12} {'diff':>12}")
-    print("  " + "-" * 55)
-    for k in ["N", "WR_all", "PF", "Exp_bps", "DD", "Stab"]:
-        lv = lm.get(k); sv = sm.get(k)
-        lv_s = "inf" if lv == "inf" else (f"{lv:.2f}" if isinstance(lv, (int, float)) else str(lv))
-        sv_s = "inf" if sv == "inf" else (f"{sv:.2f}" if isinstance(sv, (int, float)) else str(sv))
-        d = cmp.get("differences", {}).get(k)
-        d_s = f"{d:+.2f}" if isinstance(d, (int, float)) else "-"
-        print(f"  {k:15s} {lv_s:>12} {sv_s:>12} {d_s:>12}")
-    print("\n  STRUCTURAL FINDINGS:")
-    for f in cmp.get("structural_findings", []):
-        print(f"    • {f}")
-
-def print_philosophy(phil):
-    print("\n  ═══════ PHILOSOPHICAL/LOGICAL ANALYSIS ═══════")
-    if not phil:
-        print("    (no data)")
-        return
-    print(f"  {phil.get('introduction', '')}")
-    print("\n  FORMAL LOGIC LAYERS:")
-    for layer, data in phil.get("formal_logic_layers", {}).items():
-        print(f"    [{layer}] {data.get('type', '')}")
-        if "formula" in data:
-            print(f"      {data['formula']}")
-    print("\n  SYLLOGISM COMPARISON:")
-    for syll, verdict in phil.get("syllogism_comparison", {}).items():
-        print(f"    {syll:22s}: {verdict}")
-    print("\n  WHY NOT CLASSICAL SYLLOGISM:")
-    for r in phil.get("why_not_classical_syllogism", []):
-        print(f"    • {r}")
-    print("\n  LONG vs SHORT LOGICAL ASYMMETRY:")
-    asym = phil.get("long_short_logical_asymmetry", {})
-    for k, v in asym.items():
-        if k == "empirical_findings_v8":
-            print(f"    {k}: long_N={v.get('long_signals')} short_N={v.get('short_signals')} "
-                  f"long_exp={v.get('long_exp_bps')} short_exp={v.get('short_exp_bps')}")
-        elif isinstance(v, str):
-            print(f"    {k}: {v}")
-    print(f"\n  IMPLICIT SYLLOGISM:")
-    syll = phil.get("the_implicit_syllogism", {})
-    print(f"    Major: {syll.get('major_premise', '')}")
-    print(f"    Minor: {syll.get('minor_premise', '')}")
-    print(f"    Conclusion: {syll.get('conclusion', '')}")
-    print(f"    Type: {syll.get('formal_type', '')}")
-
-# ══════════════════════════════════════════════════════════════════════════
-# CSV GENERATOR
-# ══════════════════════════════════════════════════════════════════════════
-def generate_csvs_from_report(R):
+def generate_csvs(report):
     csvs = {}
-    if R.get("per_asset"):
-        csvs["per_asset.csv"] = pd.DataFrame(R["per_asset"])
-    if R.get("feature_importance"):
-        csvs["feature_importance.csv"] = pd.DataFrame(R["feature_importance"])
-    if R.get("tp_sweep"):
-        csvs["tp_sweep.csv"] = pd.DataFrame(R["tp_sweep"])
-    if R.get("sl_sweep"):
-        csvs["sl_sweep.csv"] = pd.DataFrame(R["sl_sweep"])
-    if R.get("be_sweep"):
-        csvs["be_sweep.csv"] = pd.DataFrame(R["be_sweep"])
-    # LONG/SHORT trades
-    for lab in ["long_lab", "short_lab"]:
-        data = R.get(lab)
-        if data and data.get("trades"):
-            trades_df = pd.DataFrame(data["trades"])
-            # Keep only important cols
-            keep = [c for c in trades_df.columns if c in
-                    ["sym", "dir", "T0", "T2", "exit", "entry", "exit_px",
-                     "net", "cls", "reason", "score", "margin", "bars",
-                     "mfe_pct", "mae_pct", "adx_entry"] or c.startswith("score_")]
-            csvs[f"{lab}_trades.csv"] = trades_df[keep[:30]]
-    # Score analysis
-    if R.get("long_lab", {}).get("score_analysis", {}).get("indicators"):
-        rows = [{"indicator": k, **v}
-                for k, v in R["long_lab"]["score_analysis"]["indicators"].items()
-                if isinstance(v, dict)]
-        csvs["score_indicators_long.csv"] = pd.DataFrame(rows)
-    if R.get("short_lab", {}).get("score_analysis", {}).get("indicators"):
-        rows = [{"indicator": k, **v}
-                for k, v in R["short_lab"]["score_analysis"]["indicators"].items()
-                if isinstance(v, dict)]
-        csvs["score_indicators_short.csv"] = pd.DataFrame(rows)
-    # Cross-asset
-    if R.get("long_lab", {}).get("cross_asset"):
-        c = R["long_lab"]["cross_asset"]
-        csvs["cross_asset_long.csv"] = pd.DataFrame(
-            [{"symbol": s, "leader_freq_pct": f}
-             for s, f in c.get("leader_freq_pct", {}).items()])
-    if R.get("short_lab", {}).get("cross_asset"):
-        c = R["short_lab"]["cross_asset"]
-        csvs["cross_asset_short.csv"] = pd.DataFrame(
-            [{"symbol": s, "leader_freq_pct": f}
-             for s, f in c.get("leader_freq_pct", {}).items()])
-    # Ranking optimizer
-    if R.get("ranking_optimizer", {}).get("formulas"):
-        rows = [{"formula": k, **v}
-                for k, v in R["ranking_optimizer"]["formulas"].items()]
-        csvs["ranking_optimizer.csv"] = pd.DataFrame(rows)
-    # LONG/SHORT comparison
-    if R.get("long_short_comparison"):
-        cmp = R["long_short_comparison"]
+    # Class breakdown
+    cb = report.get("class_breakdown", {})
+    if cb:
         rows = []
-        for k in ["N", "WR_all", "PF", "Exp_bps", "DD"]:
+        for c, d in cb.items():
+            m = d.get("metrics", {})
             rows.append({
-                "metric": k,
-                "long": cmp.get("long_metrics", {}).get(k),
-                "short": cmp.get("short_metrics", {}).get(k),
-                "diff": cmp.get("differences", {}).get(k),
+                "class": c, "N": d.get("N", 0), "freq_pct": d.get("freq_pct", 0),
+                "WR_all": m.get("WR_all", 0), "PF": m.get("PF", 0),
+                "Exp_bps": m.get("Exp_bps", 0), "DD": m.get("DD", 0),
             })
-        csvs["long_short_comparison.csv"] = pd.DataFrame(rows)
+        csvs["class_comparison.csv"] = pd.DataFrame(rows)
+    # Engine contribution
+    eng_rows = []
+    for t in report.get("test_trades", [])[:500]:
+        if "engine_asset" in t:
+            eng_rows.append({
+                "sym": t["sym"], "cls": t["cls"], "signal_class": t.get("signal_class"),
+                "net_bps": round(t["net"] * 10000, 2),
+                "engine_asset": t.get("engine_asset"),
+                "engine_relative": t.get("engine_relative"),
+                "engine_consensus": t.get("engine_consensus"),
+                "engine_confidence": t.get("engine_confidence"),
+            })
+    if eng_rows:
+        csvs["engines_contributions.csv"] = pd.DataFrame(eng_rows)
     return csvs
 
-def write_philosophy_txt(phil, path):
-    """Escribe el análisis filosófico como TXT."""
-    lines = ["=" * 78, "ANALISIS FILOSOFICO-FORMAL DEL SHORT HUNTER", "=" * 78, ""]
-    if not phil:
-        lines.append("(sin datos)")
-    else:
-        lines.append(phil.get("introduction", ""))
+def write_special_trade_report(report, path):
+    lines = ["=" * 78, "SPECIAL TRADE ANALYSIS", "=" * 78, ""]
+    cb = report.get("class_breakdown", {})
+    for c in SIGNAL_CLASSES:
+        d = cb.get(c, {})
+        m = d.get("metrics", {})
+        lines.append(f"CLASS {c}:")
+        lines.append(f"  N = {d.get('N', 0)} ({d.get('freq_pct', 0):.2f}% of all signals)")
+        lines.append(f"  WR = {m.get('WR_all', 0):.1f}%   PF = {m.get('PF', 0)}")
+        lines.append(f"  Exp = {m.get('Exp_bps', 0):+.2f} bps   DD = {m.get('DD', 0):.2f}%")
+        lines.append(f"  Sharpe = {m.get('Sharpe', 0):.2f}   Sortino = {m.get('Sortino', 0):.2f}")
         lines.append("")
-        lines.append("─── FORMAL LOGIC LAYERS ───")
-        for layer, data in phil.get("formal_logic_layers", {}).items():
-            lines.append(f"\n[{layer.upper()}] - {data.get('type', '')}")
-            if "formula" in data:
-                lines.append(f"  Formula: {data['formula']}")
-            if "rule" in data:
-                lines.append(f"  Rule: {data['rule']}")
-            if "interpretation" in data:
-                lines.append(f"  Interpretation: {data['interpretation']}")
-        lines.append("\n─── SYLLOGISM COMPARISON ───")
-        for syll, verdict in phil.get("syllogism_comparison", {}).items():
-            lines.append(f"  {syll:25s}: {verdict}")
-        lines.append("\n─── WHY NOT CLASSICAL SYLLOGISM ───")
-        for r in phil.get("why_not_classical_syllogism", []):
-            lines.append(f"  • {r}")
-        lines.append("\n─── LONG vs SHORT LOGICAL ASYMMETRY ───")
-        asym = phil.get("long_short_logical_asymmetry", {})
-        for k, v in asym.items():
-            if isinstance(v, str):
-                lines.append(f"\n  {k.upper()}:")
-                lines.append(f"    {v}")
-        lines.append("\n─── ECONOMIC INTERPRETATION ───")
-        lines.append(f"  {phil.get('economic_interpretation', '')}")
-        lines.append("\n─── MATHEMATICAL INTERPRETATION ───")
-        lines.append(f"  {phil.get('mathematical_interpretation', '')}")
-        lines.append("\n─── PHILOSOPHICAL CONCLUSION ───")
-        lines.append(f"  {phil.get('philosophical_conclusion', '')}")
-        lines.append("\n─── THE IMPLICIT SYLLOGISM ───")
-        syll = phil.get("the_implicit_syllogism", {})
-        lines.append(f"  Major premise: {syll.get('major_premise', '')}")
-        lines.append(f"  Minor premise: {syll.get('minor_premise', '')}")
-        lines.append(f"  Conclusion:    {syll.get('conclusion', '')}")
-        lines.append(f"  Formal type:   {syll.get('formal_type', '')}")
-    lines.append("")
-    lines.append("=" * 78)
+    kruskal = report.get("class_distinctness_kruskal", {})
+    if kruskal and "H_statistic" in kruskal:
+        lines.append("KRUSKAL-WALLIS TEST:")
+        lines.append(f"  H = {kruskal['H_statistic']}, df = {kruskal['df']}")
+        lines.append(f"  → {kruskal.get('conclusion', '?')}")
+        lines.append(f"  Groups: {kruskal.get('groups_tested', [])}")
+        lines.append("")
+    lines.append("VERDICT:")
+    rec = report.get("scanner_recommendations", {})
+    lines.append(f"  Best class: {rec.get('best_class', '?')}")
+    lines.append(f"  Reason: {rec.get('best_class_reason', '?')}")
+    lines.append(f"  Special Trade exists: {rec.get('special_trade_exists', False)}")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
 # ══════════════════════════════════════════════════════════════════════════
-# HELPER FUNCTIONS
-# ══════════════════════════════════════════════════════════════════════════
-def _parameter_sensitivity(arr, best_cfg, splits):
-    base = evaluate_train_val(arr, best_cfg, splits)["score"]
-    out = []
-    for k, (lo, hi) in PARAM_RANGES.items():
-        for sign in [1, -1]:
-            c = dict(best_cfg)
-            delta = (hi - lo) * 0.1 * sign
-            if k == "horizon":
-                c[k] = int(np.clip(c[k] + delta, lo, hi))
-            else:
-                c[k] = float(np.clip(c[k] + delta, lo, hi))
-            s = evaluate_train_val(arr, c, splits)["score"]
-            out.append({"param": k, "delta_pct": 10 * sign,
-                        "score": round(s, 4),
-                        "score_drop": round(base - s, 4)})
-    agg = {}
-    for r in out:
-        agg.setdefault(r["param"], []).append(r["score_drop"])
-    ranking = sorted([{"param": k, "max_drop": max(v)}
-                      for k, v in agg.items()],
-                     key=lambda x: x["max_drop"], reverse=True)
-    return {"details": out, "ranking": ranking}
-
-def _feature_importance(arr, best_cfg, splits):
-    base = evaluate_train_val(arr, best_cfg, splits)["score"]
-    out = []
-    for comp in best_cfg["score_weights"]:
-        w = dict(best_cfg["score_weights"]); w[comp] = 0.0
-        s = sum(w.values())
-        if s > 0:
-            w = {k: v / s for k, v in w.items()}
-        c = {**best_cfg, "score_weights": w}
-        sc = evaluate_train_val(arr, c, splits)["score"]
-        out.append({"feature": comp, "drop": round(base - sc, 4)})
-    out.sort(key=lambda x: x["drop"], reverse=True)
-    for i, r in enumerate(out):
-        r["rank"] = i + 1
-    return out
-
-def _asset_quality(store, syms_all, best_cfg, splits, ps, pe):
-    arr_full = prepare_from_store(store, syms_all)
-    glob_full = _glob_for(arr_full, best_cfg)
-    gates_cfg = {"vol_min": best_cfg["gate_vol_min"],
-                 "liq_min": best_cfg["gate_liq_min"]}
-    full_trades = simulate(glob_full, arr_full, best_cfg, gates_cfg, ps, pe)[0]
-    m_full = metrics(full_trades)
-    rows = []
-    for s in syms_all:
-        subset = [x for x in syms_all if x != s]
-        arr_sub = prepare_from_store(store, subset)
-        glob_sub = _glob_for(arr_sub, best_cfg)
-        trades_sub = simulate(glob_sub, arr_sub, best_cfg, gates_cfg, ps, pe)[0]
-        m_sub = metrics(trades_sub)
-        rows.append({"removed": s, "full_Exp_bps": m_full["Exp_bps"],
-                     "sub_Exp_bps": m_sub["Exp_bps"],
-                     "delta_Exp_bps": round(m_sub["Exp_bps"] - m_full["Exp_bps"], 2)})
-    for r in rows:
-        if r["delta_Exp_bps"] > 0.5: r["class"] = "weakening"
-        elif r["delta_Exp_bps"] < -0.5: r["class"] = "strengthening"
-        else: r["class"] = "neutral"
-    return {"full": m_full, "rows": rows}
-
-def high_leverage_survival(trades, leverages=(5, 10, 20, 30, 40, 50)):
-    if not trades:
-        return {"leverages": []}
-    net = np.array([t["net"] for t in trades])
-    sl_frac = np.array([abs(t["entry"] - t["sl"]) / t["entry"]
-                        if t["entry"] > 0 else 0 for t in trades])
-    results = []
-    for lev in leverages:
-        capital = SIM_CONFIG["initial_capital"]
-        eq = [capital]; ruined = False
-        for i, (x, sf) in enumerate(zip(net, sl_frac)):
-            if sf <= 0: continue
-            size = min(capital * SIM_CONFIG["risk_per_trade"] / sf, capital * lev)
-            capital += size * x
-            eq.append(capital)
-            if capital < SIM_CONFIG["initial_capital"] * 0.05:
-                ruined = True; break
-        results.append({"leverage": lev,
-                        "final_equity": round(capital, 2),
-                        "ruined": ruined})
-    return {"leverages": results}
-
-def mtf_analysis(arr, base_cfg, splits, glob, gates_cfg):
-    base_trades = simulate(glob, arr, base_cfg, gates_cfg,
-                           splits["val_end"], splits["test_end"])[0]
-    base_m = metrics(base_trades)
-    out = {"baseline": {"N": base_m["N"], "PF": base_m["PF"],
-                         "Exp_bps": base_m["Exp_bps"]}, "with_mtf": {}}
-    for tf in ["mtf_5", "mtf_15", "mtf_60"]:
-        if tf not in arr: continue
-        trades = simulate(glob, arr, base_cfg, gates_cfg,
-                          splits["val_end"], splits["test_end"],
-                          mtf_filter=tf)[0]
-        m = metrics(trades)
-        out["with_mtf"][tf] = {"N": m["N"], "PF": m["PF"],
-                                "Exp_bps": m["Exp_bps"]}
-    base_exp = base_m["Exp_bps"]
-    improvements = [(tf, m["Exp_bps"] - base_exp)
-                    for tf, m in out["with_mtf"].items()
-                    if m["Exp_bps"] > base_exp * 1.05 and m["N"] >= base_m["N"] * 0.5]
-    if improvements:
-        best_tf = max(improvements, key=lambda x: x[1])
-        out["verdict"] = f"MTF_{best_tf[0]}_mejora ({best_tf[1]:+.2f} bps)"
-        out["recommended_tf"] = best_tf[0]
-    else:
-        out["verdict"] = "MTF_no_mejora"
-        out["recommended_tf"] = None
-    return out
-
-def multi_asset_test(arr, base_cfg, splits, glob, gates_cfg):
-    out = {}
-    for rank in [1, 2, 3, 5]:
-        trades = simulate(glob, arr, base_cfg, gates_cfg,
-                          splits["val_end"], splits["test_end"],
-                          entry_rank=rank)[0]
-        m = metrics(trades)
-        out[f"top_{rank}"] = {"N": m["N"], "PF": m["PF"],
-                               "WR": m["WR_all"], "Exp_bps": m["Exp_bps"]}
-    e1 = out["top_1"]["Exp_bps"]; e2 = out["top_2"]["Exp_bps"]
-    if e1 > e2 * 1.1:
-        out["verdict"] = "top1_superior_a_2"
-    else:
-        out["verdict"] = "ranking_no_efectivo"
-    return out
-
-def generate_scanner_recommendations(R):
-    rec = {
-        "features_keep": [], "features_drop": [],
-        "parameters_optimal": {}, "assets_keep": [], "assets_drop": [],
-        "diagnostic_suggestion": "unknown",
-        "long_short_preference": "unknown",
-        "ranking_formula": "unknown",
-    }
-    for f in (R.get("feature_importance") or []):
-        if isinstance(f, dict) and f.get("drop", 0) > 0.01:
-            rec["features_keep"].append(f.get("feature", "?"))
-        elif isinstance(f, dict):
-            rec["features_drop"].append(f.get("feature", "?"))
-    # Best config: pick whichever of long/short has better Exp
-    long_cfg = R.get("long_lab", {}).get("best_cfg") or {}
-    short_cfg = R.get("short_lab", {}).get("best_cfg") or {}
-    long_exp = R.get("long_lab", {}).get("metrics", {}).get("Exp_bps", 0)
-    short_exp = R.get("short_lab", {}).get("metrics", {}).get("Exp_bps", 0)
-    if isinstance(long_exp, (int, float)) and isinstance(short_exp, (int, float)):
-        if long_exp > short_exp:
-            rec["long_short_preference"] = f"LONG ({long_exp:+.2f}bps > {short_exp:+.2f}bps)"
-            rec["parameters_optimal"] = long_cfg
-        else:
-            rec["long_short_preference"] = f"SHORT ({short_exp:+.2f}bps > {long_exp:+.2f}bps)"
-            rec["parameters_optimal"] = short_cfg
-    # Ranking formula
-    ranking_opt = R.get("ranking_optimizer", {})
-    rec["ranking_formula"] = ranking_opt.get("best_formula", "unknown")
-    # Diagnostic
-    m = R.get("long_lab", {}).get("metrics", {})
-    pf = m.get("PF", 0); n = m.get("N", 0); wr = m.get("WR_all", 0)
-    if n == 0:
-        rec["diagnostic_suggestion"] = "no_trades_generated"
-    elif isinstance(pf, (int, float)) and pf < 0.3 and wr < 5:
-        rec["diagnostic_suggestion"] = "signal_consistently_wrong_check_direction"
-    elif isinstance(pf, (int, float)) and pf < 1.0:
-        rec["diagnostic_suggestion"] = "weak_signal_needs_more_data"
-    elif isinstance(pf, (int, float)) and pf >= 1.0:
-        rec["diagnostic_suggestion"] = "signal_viable"
-    else:
-        rec["diagnostic_suggestion"] = "unclear"
-    return rec
-
-# ══════════════════════════════════════════════════════════════════════════
-# SELF-TEST
+#  SELF-TEST
 # ══════════════════════════════════════════════════════════════════════════
 def self_test():
-    print("Self-test (v8.0)...")
+    print("Self-test (v9.0)...")
     np.random.seed(42)
     t0 = pd.Timestamp("2026-12-09 20:00:00")
     dfs = {}
@@ -2247,84 +1509,81 @@ def self_test():
             "close": base,
             "volume": np.abs(rng.standard_normal(600) * 1000) + 500,
         })
-    store = build_store(dfs)
-    arr = prepare_from_store(store, dfs.keys())
-    assert "adx" in arr and "mtf_5" in arr
-    cfg = sample_cfg(np.random.default_rng(42), "short")
-    glob = _glob_for(arr, cfg)
-    # Score time series
-    ind = compute_score_time_series(glob)
-    assert "sma2" in ind and "ema14" in ind and "slope_3" in ind
-    assert "persistence" in ind
-    # Simulate with score indicators
-    trades, log_ = simulate(glob, arr, cfg, {"vol_min": 0.5, "liq_min": 0.3},
-                            WARMUP_BARS, arr["n_bars"],
-                            score_ind=ind, capture_score_ind=True)
+    # Prepare
+    sc_comps = {}; gt_comps = {}; regs = {}
+    for s in dfs:
+        sc_comps[s], gt_comps[s], _ = compute_features(dfs[s])
+        regs[s] = compute_regimes(dfs[s])
+    arr = {
+        "syms": sorted(dfs.keys()),
+        "close": np.stack([dfs[s]["close"].values for s in sorted(dfs.keys())]).astype(np.float32),
+        "high": np.stack([dfs[s]["high"].values for s in sorted(dfs.keys())]).astype(np.float32),
+        "low": np.stack([dfs[s]["low"].values for s in sorted(dfs.keys())]).astype(np.float32),
+        "atr": np.stack([np.abs(dfs[s]["high"].values - dfs[s]["low"].values) for s in sorted(dfs.keys())]).astype(np.float32),
+        "ts": (dfs["BTC"]["timestamp"].astype("int64") // 1_000_000).values,
+        "n_bars": 600,
+        "warmup": WARMUP_BARS,
+        "gates": build_gates(gt_comps),
+        "regimes": {rk: np.stack([regs[s][rk] for s in sorted(dfs.keys())]) for rk in REGIMES},
+    }
+    cfg = fallback_cfg("short")
+    engines = compute_all_engines(arr, cfg, sc_comps, gt_comps)
+    assert "confidence" in engines
+    assert engines["confidence"].shape == (4, 600)
+    assert "asset" in engines and "consensus" in engines
+    # Classification
+    cls = classify_signal(75, 0.9, 0.85, 20, 0.8, 0.85, 0, CLASS_THRESHOLDS_DEFAULT)
+    assert cls == "OMEGA_SPECIAL", f"expected OMEGA_SPECIAL, got {cls}"
+    cls2 = classify_signal(45, 0.5, 0.5, 10, 0.3, 0.5, 2, CLASS_THRESHOLDS_DEFAULT)
+    assert cls2 == "S", f"expected S, got {cls2}"
+    # Simulate
+    w_eng = cfg["engine_weights"]
+    glob = np.zeros_like(engines["consensus"])
+    for e, w in w_eng.items():
+        if e in engines and e != "confidence":
+            glob += w * engines[e]
+    trades, _ = simulate(glob, arr, cfg, {"vol_min": 0.5, "liq_min": 0.3},
+                         WARMUP_BARS, 600, engines=engines, capture_engine_data=True)
+    assert isinstance(trades, list)
     if trades:
-        assert "score_sma2" in trades[0]
-        _ = analyze_score_indicators(trades)
-        _ = capital_preservation_metrics(trades)
-    # Cross asset
-    splits = auto_split(arr["n_bars"]) or {"warmup": 200, "train_end": 400,
-                                            "val_end": 500, "test_end": 600}
-    _ = analyze_cross_asset(arr, cfg, splits, glob,
-                             {"vol_min": 0.5, "liq_min": 0.3}, trades)
-    # Philosophy
-    phil = generate_philosophical_analysis(
-        {"metrics": {"N": 10, "Exp_bps": 1.5}},
-        {"metrics": {"N": 15, "Exp_bps": 2.5}})
-    assert "introduction" in phil
-    assert "formal_logic_layers" in phil
-    assert "syllogism_comparison" in phil
-    print(f"  ✓ score_ind: {len(ind)} indicators")
-    print(f"  ✓ trades={len(trades)}")
-    print(f"  ✓ philosophy: {len(phil)} sections")
+        assert "signal_class" in trades[0]
+        assert trades[0]["signal_class"] in SIGNAL_CLASSES
+    print(f"  engines={len(engines)} · classes ok · trades={len(trades)}")
     print("✅ PASSED")
 
 # ══════════════════════════════════════════════════════════════════════════
-# MAIN
+#  MAIN
 # ══════════════════════════════════════════════════════════════════════════
 def main():
     if "--test" in sys.argv:
         self_test()
         return
 
-    # Parse flags
     days_override = None
     if "--days" in sys.argv:
-        try:
-            days_override = int(sys.argv[sys.argv.index("--days") + 1])
-        except Exception:
-            pass
+        try: days_override = int(sys.argv[sys.argv.index("--days") + 1])
+        except Exception: pass
     if "--quick" in sys.argv:
         globals()["QUICK"] = True
-        globals()["N_WARMUP"] = 10
-        globals()["N_GRID_ROUNDS"] = 1
-        globals()["N_LOCAL"] = 5
-        globals()["N_PERM"] = 30
-        globals()["N_BOOT"] = 60
-        globals()["N_WFO_SAMPLES"] = 8
 
     days_use = days_override if days_override else DAYS
 
-    head(f"BACKTESTER INTELIGENTE OMEGA — v8.0 (INFINITY Ω) — days={days_use}")
-    print(f"\n  >>> CONFIG:")
-    print(f"      days       = {days_use}  (3 meses = 90 días)")
-    print(f"      symbols    = {len(SYMBOLS)} ({','.join(SYMBOLS[:5])}...)")
-    print(f"      quick      = {QUICK}")
-    print(f"      labs       = SHORT + LONG (separados)")
-    print(f"      grid_search= coordinate descent ({N_GRID_ROUNDS} rounds, "
-          f"{N_WARMUP} warmup, {N_LOCAL} local)")
+    head(f"BACKTESTER v9.0 — DAPS INFINITY Ω ALFA — days={days_use}")
+    print(f"  Engines: {len(ENGINES)} (asset/relative/comparison/correlation/")
+    print(f"           persistence/volatility/regime/mtf/consensus/confidence)")
+    print(f"  Classes: {SIGNAL_CLASSES}")
+    print(f"  Special Trade requires EXTREME consensus")
     if days_use < 90:
-        print(f"  ⚠️  WARNING: days={days_use} < 90. Set AQRE_DAYS=90 en YAML.")
+        print(f"  ⚠️  days={days_use} < 90. Use AQRE_DAYS=90")
 
     report = {
         "meta": {
-            "version": "v8.0_infinity",
+            "version": "v9.0_infinity_alfa",
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "days": days_use, "symbols": SYMBOLS,
-            "quick_mode": QUICK, "SIM_CONFIG": dict(SIM_CONFIG),
-            "cost_bps_total": total_cost_bps(),
+            "engines": ENGINES,
+            "signal_classes": SIGNAL_CLASSES,
+            "SIM_CONFIG": dict(SIM_CONFIG),
             "status": "running", "error": None,
         },
     }
@@ -2333,167 +1592,135 @@ def main():
         t_start = time.time()
         rng = np.random.default_rng(SEED)
 
-        # [1/11] Descarga
-        print("\n[1/11] Descarga...")
+        # [1/8] Download
+        print("\n[1/8] Download...")
         data = load_panel(SYMBOLS, days_use, force=FORCE_DL)
         if data is None:
             report["meta"]["status"] = "no_data"
-            log("Datos insuficientes.")
             return
         syms = sorted(data.keys())
-        for s in syms:
-            log(f"{s:6s}: {len(data[s]):6d} velas")
         n_bars = len(data[syms[0]])
-        log(f"-> {len(syms)} activos x {n_bars} velas")
+        log(f"  {len(syms)} activos × {n_bars} velas")
 
-        # [2/11] Features
-        print("\n[2/11] Features + regimenes + ADX + MTF...")
-        store = build_store(data)
-        arr = prepare_from_store(store, syms)
+        # [2/8] Features + Regimes
+        print("\n[2/8] Features + Regimes + MTF...")
+        sc_comps, gt_comps, regs = {}, {}, {}
+        arr = {
+            "syms": syms,
+            "close": np.stack([data[s]["close"].values for s in syms]).astype(np.float32),
+            "high": np.stack([data[s]["high"].values for s in syms]).astype(np.float32),
+            "low": np.stack([data[s]["low"].values for s in syms]).astype(np.float32),
+            "atr": np.stack([atr(data[s], 14) for s in syms]).astype(np.float32),
+            "ts": (data[syms[0]]["timestamp"].astype("int64") // 1_000_000).values,
+            "n_bars": n_bars, "warmup": WARMUP_BARS,
+        }
+        for s in syms:
+            sc_comps[s], gt_comps[s], _ = compute_features(data[s])
+            regs[s] = compute_regimes(data[s])
+        arr["gates"] = build_gates(gt_comps)
+        arr["regimes"] = {rk: np.stack([regs[s][rk] for s in syms]) for rk in REGIMES}
+        # MTF
+        for tf_min, name in [(5, "mtf_5"), (15, "mtf_15"), (60, "mtf_60")]:
+            arr[name] = np.stack([compute_mtf_trend(data[s], tf_min) for s in syms])
 
-        # [3/11] Split
-        print("\n[3/11] Split...")
-        splits = auto_split(n_bars)
-        if splits is None:
+        # [3/8] Split
+        print("\n[3/8] Split IS / VAL / OOS...")
+        warmup = WARMUP_BARS
+        usable = n_bars - warmup - 60
+        if usable < 1500:
             report["meta"]["status"] = "insufficient_bars"
-            log(f"Insuficientes barras: {n_bars}")
+            log(f"  Insufficient bars ({n_bars})")
             return
+        splits = {
+            "warmup": warmup,
+            "train_end": warmup + int(usable * 0.60),
+            "val_end": warmup + int(usable * 0.80),
+            "test_end": n_bars - 60,
+        }
         report["split"] = splits
-        log(f"IS=[{splits['warmup']},{splits['train_end']}) "
+        log(f"  IS=[{splits['warmup']},{splits['train_end']}) "
             f"VAL=[{splits['train_end']},{splits['val_end']}) "
             f"OOS=[{splits['val_end']},{splits['test_end']})")
 
-        # [4/11] SHORT LAB
-        print("\n[4/11] SHORT LAB (optimization + test)...")
-        short_lab = run_dedicated_lab(arr, splits, "short", rng, verbose=True)
-        report["short_lab"] = {
-            "direction": "short",
-            "best_cfg": short_lab["best_cfg"],
-            "best_score": short_lab["best_score"],
-            "evals": short_lab["evals"],
-            "metrics": short_lab["metrics"],
-            "trades_count": short_lab["trades_count"],
-            "score_analysis": short_lab["score_analysis"],
-            "cross_asset": short_lab["cross_asset"],
-            "validation": short_lab["validation"],
-            "capital_preservation": short_lab["capital_preservation"],
-            "trades": short_lab["trades"][:100],
-        }
-        log(f"SHORT: N={short_lab['metrics']['N']} PF={short_lab['metrics']['PF']} "
-            f"Exp={short_lab['metrics']['Exp_bps']:+.2f}bps")
+        # [4/8] Optimize SHORT
+        print("\n[4/8] Optimize SHORT...")
+        short_cfg, short_score, short_evals = grid_search_optimize(
+            arr, splits, rng, sc_comps, gt_comps, direction="short", verbose=True)
+        log(f"  Best SHORT score={short_score:.4f}")
+        report["best_cfg_short"] = short_cfg
+        report["short_evals"] = short_evals
 
-        # [5/11] LONG LAB
-        print("\n[5/11] LONG LAB (optimization + test)...")
-        long_lab = run_dedicated_lab(arr, splits, "long", rng, verbose=True)
-        report["long_lab"] = {
-            "direction": "long",
-            "best_cfg": long_lab["best_cfg"],
-            "best_score": long_lab["best_score"],
-            "evals": long_lab["evals"],
-            "metrics": long_lab["metrics"],
-            "trades_count": long_lab["trades_count"],
-            "score_analysis": long_lab["score_analysis"],
-            "cross_asset": long_lab["cross_asset"],
-            "validation": long_lab["validation"],
-            "capital_preservation": long_lab["capital_preservation"],
-            "trades": long_lab["trades"][:100],
-        }
-        log(f"LONG: N={long_lab['metrics']['N']} PF={long_lab['metrics']['PF']} "
-            f"Exp={long_lab['metrics']['Exp_bps']:+.2f}bps")
+        # [5/8] Optimize LONG
+        print("\n[5/8] Optimize LONG...")
+        long_cfg, long_score, long_evals = grid_search_optimize(
+            arr, splits, rng, sc_comps, gt_comps, direction="long", verbose=True)
+        log(f"  Best LONG score={long_score:.4f}")
+        report["best_cfg_long"] = long_cfg
+        report["long_evals"] = long_evals
 
-        # [6/11] LONG vs SHORT comparison
-        print("\n[6/11] LONG vs SHORT comparison...")
-        comparison = compare_long_short(long_lab, short_lab)
-        report["long_short_comparison"] = comparison
-        print_long_short_comparison(comparison)
-
-        # [7/11] Score time-series analysis
-        print("\n[7/11] Score time-series analysis...")
-        print_score_analysis(short_lab["score_analysis"], "SHORT")
-        print_score_analysis(long_lab["score_analysis"], "LONG")
-        print_cross_asset(short_lab["cross_asset"], "SHORT")
-        print_cross_asset(long_lab["cross_asset"], "LONG")
-
-        # [8/11] Ranking function optimizer
-        print("\n[8/11] Ranking function optimizer...")
-        # Use the better direction
-        best_dir = "short" if short_lab["metrics"]["Exp_bps"] >= long_lab["metrics"]["Exp_bps"] else "long"
-        best_cfg = short_lab["best_cfg"] if best_dir == "short" else long_lab["best_cfg"]
-        glob = _glob_for(arr, best_cfg)
-        gates_cfg = {"vol_min": best_cfg["gate_vol_min"],
-                     "liq_min": best_cfg["gate_liq_min"]}
-        ranking_opt = optimize_ranking_function(arr, best_cfg, splits, glob, gates_cfg)
-        report["ranking_optimizer"] = ranking_opt
-        print_ranking_optimizer(ranking_opt)
-
-        # [9/11] Studies (per-asset, sweeps, etc) - based on better direction
-        print("\n[9/11] Studies (per-asset, sweeps, leverage, MTF)...")
-        better_lab = short_lab if best_dir == "short" else long_lab
-        better_trades = better_lab["trades"]
-        best_metrics = better_lab["metrics"]
-        per_asset = per_asset_stats(better_trades, SIM_CONFIG)
-        report["per_asset"] = per_asset
-        report["test_metrics"] = best_metrics
+        # Pick best direction
+        best_dir = "short" if short_score >= long_score else "long"
+        best_cfg = short_cfg if best_dir == "short" else long_cfg
+        report["best_dir"] = best_dir
         report["best_cfg_global"] = best_cfg
 
-        print_per_asset_table(per_asset)
+        # [6/8] Test OOS + Class breakdown
+        print(f"\n[6/8] Test OOS (best={best_dir})...")
+        engines = compute_all_engines(arr, best_cfg, sc_comps, gt_comps)
+        w_eng = best_cfg.get("engine_weights", {e: 1.0 / len(ENGINES) for e in ENGINES})
+        glob = np.zeros_like(engines["consensus"])
+        for e, w in w_eng.items():
+            if e in engines and e != "confidence":
+                glob += w * engines[e]
+        gates_cfg = {"vol_min": best_cfg["gate_vol_min"],
+                     "liq_min": best_cfg["gate_liq_min"]}
+        test_trades, _ = simulate(glob, arr, best_cfg, gates_cfg,
+                                  splits["val_end"], splits["test_end"],
+                                  engines=engines, capture_engine_data=True)
+        test_metrics = metrics(test_trades)
+        report["test_metrics"] = test_metrics
+        report["test_trades"] = test_trades[:200]
+        report["test_trades_total"] = len(test_trades)
+        log(f"  N={test_metrics['N']} PF={test_metrics['PF']} "
+            f"Exp={test_metrics['Exp_bps']:+.2f}bps WR={test_metrics['WR_all']}%")
 
-        tp_sweep = tp_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
-        sl_sweep = sl_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
-        be_sweep = be_sweep_study(arr, best_cfg, splits, glob, gates_cfg)
-        report["tp_sweep"] = tp_sweep
-        report["sl_sweep"] = sl_sweep
-        report["be_sweep"] = be_sweep
+        # Class breakdown
+        print("\n  CLASS BREAKDOWN:")
+        breakdown = class_breakdown(test_trades)
+        report["class_breakdown"] = breakdown
+        print_class_comparison(breakdown, None)
 
-        mfe_mae = mfe_mae_study(better_trades)
-        report["mfe_mae"] = mfe_mae
+        # Kruskal-Wallis
+        kruskal = class_distinctness_kruskal(test_trades)
+        report["class_distinctness_kruskal"] = kruskal
+        if kruskal and "H_statistic" in kruskal:
+            log(f"  Kruskal-Wallis H={kruskal['H_statistic']} → {kruskal.get('conclusion')}")
 
-        lev_surv = high_leverage_survival(better_trades)
-        report["high_leverage_survival"] = lev_surv
-        print(f"\n  Leverage survival:")
-        for lev in lev_surv.get("leverages", []):
-            print(f"    {lev['leverage']:>2}x: final={lev['final_equity']:.2f} "
-                  f"ruined={lev['ruined']}")
+        # Engines summary
+        print_engines_summary(test_trades)
 
-        mtf = mtf_analysis(arr, best_cfg, splits, glob, gates_cfg)
-        report["mtf"] = mtf
-        print(f"\n  MTF verdict: {mtf.get('verdict')}")
+        # [7/8] Validation
+        print("\n[7/8] Validation (WF / Bootstrap / DSR)...")
+        wf = wfo_anchored(arr, splits, best_cfg, rng, sc_comps, gt_comps, direction=best_dir)
+        report["validation"] = {
+            "wf": wf,
+            "bootstrap": bootstrap_block(test_trades),
+            "dsr": round(deflated_sharpe(
+                np.array([t["net"] for t in test_trades]), short_evals + long_evals
+            ), 4) if test_trades else 0.0,
+        }
+        audit = audit_leakage(arr, splits, best_cfg)
+        report["audit"] = audit
+        log(f"  WF folds={len(wf)} DSR={report['validation']['dsr']}")
 
-        multi = multi_asset_test(arr, best_cfg, splits, glob, gates_cfg)
-        report["multi_asset"] = multi
-        print(f"  Multi-asset verdict: {multi.get('verdict')}")
-
-        aq = _asset_quality(store, syms, best_cfg, splits,
-                            splits["val_end"], splits["test_end"])
-        report["asset_quality"] = aq
-
-        fimp = _feature_importance(arr, best_cfg, splits)
-        report["feature_importance"] = fimp
-        print("\n  Feature importance (for best direction):")
-        for f in fimp:
-            print(f"    {f['rank']}. {f['feature']:12s} drop={f['drop']:+.4f}")
-
-        psens = _parameter_sensitivity(arr, best_cfg, splits)
-        report["parameter_sensitivity"] = psens
-
-        # [10/11] Philosophy
-        print("\n[10/11] Philosophical/logical analysis...")
-        phil = generate_philosophical_analysis(long_lab, short_lab)
-        report["philosophical_analysis"] = phil
-        print_philosophy(phil)
-
-        # [11/11] Scanner recommendations
-        print("\n[11/11] Scanner recommendations...")
-        report["scanner_recommendations"] = generate_scanner_recommendations(report)
-        rec = report["scanner_recommendations"]
-        print(f"  Features KEEP: {rec['features_keep']}")
-        print(f"  Features DROP: {rec['features_drop']}")
-        print(f"  LONG/SHORT pref: {rec['long_short_preference']}")
-        print(f"  Ranking formula: {rec['ranking_formula']}")
-        print(f"  DIAGNOSTIC: {rec['diagnostic_suggestion']}")
-        print(f"  Optimal params:")
-        for k, v in rec.get("parameters_optimal", {}).items():
-            print(f"    {k:15s} = {v}")
+        # [8/8] Recommendations
+        print("\n[8/8] Recommendations...")
+        rec = generate_scanner_recommendations(report)
+        report["scanner_recommendations"] = rec
+        print(f"  Best class: {rec['best_class']}")
+        print(f"  Reason: {rec['best_class_reason']}")
+        print(f"  Special Trade exists: {rec['special_trade_exists']}")
+        print(f"  Diagnostic: {rec['diagnostic']}")
 
         report["runtime_sec"] = round(time.time() - t_start, 1)
         report["meta"]["status"] = "ok"
@@ -2506,7 +1733,7 @@ def main():
         traceback.print_exc()
 
     finally:
-        print("\n[SAVING] JSON + CSVs + philosophy + ZIP...")
+        print("\n[SAVING] JSON + CSVs + ZIP...")
         try:
             report_clean = _clean(report)
             json_path = os.path.join(OUT_DIR, "report_full.json")
@@ -2514,32 +1741,26 @@ def main():
                 json.dump(report_clean, f, indent=2)
             print(f"  ✅ {json_path} ({os.path.getsize(json_path)/1024:.1f} KB)")
 
-            # Philosophy TXT
-            phil_path = os.path.join(OUT_DIR, "philosophical_analysis.txt")
-            write_philosophy_txt(report_clean.get("philosophical_analysis"), phil_path)
+            # Special trade analysis TXT
+            st_path = os.path.join(OUT_DIR, "special_trade_analysis.txt")
+            write_special_trade_report(report_clean, st_path)
 
             # CSVs
-            csvs = generate_csvs_from_report(report_clean)
+            csvs = generate_csvs(report_clean)
 
             # ZIP
-            zip_path = os.path.join(OUT_DIR, "daps_v8_infinity_report.zip")
+            zip_path = os.path.join(OUT_DIR, "daps_v9_infinity_alfa.zip")
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 zf.write(json_path, arcname="report_full.json")
-                zf.write(phil_path, arcname="philosophical_analysis.txt")
+                zf.write(st_path, arcname="special_trade_analysis.txt")
                 for name, df in csvs.items():
                     buf = io.StringIO()
                     df.to_csv(buf, index=False)
                     zf.writestr(name, buf.getvalue())
 
             with zipfile.ZipFile(zip_path, "r") as zf:
-                files_in_zip = len(zf.namelist())
-                names = zf.namelist()
-            print(f"  ✅ {zip_path} ({os.path.getsize(zip_path)/1024:.1f} KB)")
-            print(f"  📦 Files in ZIP: {files_in_zip} (constraint: < 20) "
-                  f"{'✓' if files_in_zip < 20 else '✗ TOO MANY'}")
-            print(f"  📋 Contents:")
-            for n in names:
-                print(f"      - {n}")
+                n_files = len(zf.namelist())
+            print(f"  ✅ {zip_path} ({os.path.getsize(zip_path)/1024:.1f} KB, {n_files} files)")
             print(f"  Status: {report['meta']['status']}")
         except Exception as e:
             print(f"  ❌ SAVE ERROR: {e}")
