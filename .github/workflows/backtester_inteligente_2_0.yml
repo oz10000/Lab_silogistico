@@ -1,0 +1,166 @@
+name: Backtester Inteligente 2.0 — DAPS Infinity Ω
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Fase a ejecutar: f0 (validate) | f1 (hypotheses) | f2 (robustness) | f3 (expand) | full (all)"
+        default: "f0"
+        type: choice
+        options: [f0, f1, f2, f3, full]
+      symbols:
+        description: "Símbolos (coma)"
+        default: "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC"
+      days:
+        description: "Días de velas 1m (default 90 = 3 meses)"
+        default: "90"
+      zero_cost:
+        description: "Ablación sin costes [0/1]"
+        default: "0"
+      invert_short:
+        description: "Invertir score SHORT [0/1]"
+        default: "0"
+      lambda_target:
+        description: "Apalancamiento objetivo (1, 5, 10, 20)"
+        default: "10"
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "configs/**"
+      - "backtester_inteligente_2_0.py"
+      - "requirements.txt"
+      - ".github/workflows/backtester_inteligente_2_0.yml"
+
+jobs:
+  backtest-2-0:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      AQRE_SYMBOLS: ${{ github.event.inputs.symbols || 'BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC' }}
+      AQRE_DAYS: ${{ github.event.inputs.days || '90' }}
+      AQRE_ZERO_COST: ${{ github.event.inputs.zero_cost || '0' }}
+      AQRE_INVERT_SHORT: ${{ github.event.inputs.invert_short || '0' }}
+      AQRE_LAMBDA: ${{ github.event.inputs.lambda_target || '10' }}
+      AQRE_PHASE: ${{ github.event.inputs.phase || 'f0' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Cache data
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: cache/
+          key: bt2-candles-${{ env.AQRE_SYMBOLS }}-d${{ env.AQRE_DAYS }}-${{ github.run_id }}
+          restore-keys: |
+            bt2-candles-${{ env.AQRE_SYMBOLS }}-d${{ env.AQRE_DAYS }}-
+            bt2-candles-
+
+      - name: Self-test (unit)
+        run: python -m pytest tests/ -v --tb=short
+
+      - name: Pre-flight (config + schema + data)
+        id: preflight
+        run: |
+          python backtester_inteligente_2_0.py --preflight
+        continue-on-error: true
+
+      - name: "F0 — Validation (edge bruto)"
+        if: env.AQRE_PHASE == 'f0' || env.AQRE_PHASE == 'full'
+        id: f0
+        run: |
+          python backtester_inteligente_2_0.py \
+            --phase f0 \
+            --days ${{ env.AQRE_DAYS }} \
+            --symbols "${{ env.AQRE_SYMBOLS }}" \
+            --zero-cost ${{ env.AQRE_ZERO_COST }} \
+            --invert-short ${{ env.AQRE_INVERT_SHORT }} \
+            --lambda-target ${{ env.AQRE_LAMBDA }} \
+            --output experiments/runs/${{ github.run_id }}/
+        continue-on-error: true
+
+      - name: "F1 — Hypotheses (ablation, sensitivity, regime)"
+        if: (env.AQRE_PHASE == 'f1' || env.AQRE_PHASE == 'full') && steps.f0.outcome == 'success'
+        id: f1
+        run: |
+          python backtester_inteligente_2_0.py \
+            --phase f1 \
+            --days ${{ env.AQRE_DAYS }} \
+            --symbols "${{ env.AQRE_SYMBOLS }}" \
+            --lambda-target ${{ env.AQRE_LAMBDA }} \
+            --output experiments/runs/${{ github.run_id }}/
+        continue-on-error: true
+
+      - name: "F2 — Robustness (PBO, White RC, cross-exchange)"
+        if: (env.AQRE_PHASE == 'f2' || env.AQRE_PHASE == 'full') && steps.f1.outcome == 'success'
+        id: f2
+        run: |
+          python backtester_inteligente_2_0.py \
+            --phase f2 \
+            --days ${{ env.AQRE_DAYS }} \
+            --symbols "${{ env.AQRE_SYMBOLS }}" \
+            --lambda-target ${{ env.AQRE_LAMBDA }} \
+            --output experiments/runs/${{ github.run_id }}/
+        continue-on-error: true
+
+      - name: "F3 — Expansion (pairs, multi-TF, new features)"
+        if: (env.AQRE_PHASE == 'f3' || env.AQRE_PHASE == 'full') && steps.f2.outcome == 'success'
+        id: f3
+        run: |
+          python backtester_inteligente_2_0.py \
+            --phase f3 \
+            --days ${{ env.AQRE_DAYS }} \
+            --symbols "${{ env.AQRE_SYMBOLS }}" \
+            --lambda-target ${{ env.AQRE_LAMBDA }} \
+            --output experiments/runs/${{ github.run_id }}/
+        continue-on-error: true
+
+      - name: "M9 — Scientific report"
+        if: always()
+        run: |
+          python backtester_inteligente_2_0.py \
+            --report-only \
+            --run-id ${{ github.run_id }} \
+            --output experiments/runs/${{ github.run_id }}/
+
+      - name: List artifacts
+        if: always()
+        run: |
+          echo "=== Run directory ==="
+          ls -la experiments/runs/${{ github.run_id }}/ 2>&1 || true
+          echo "=== Registry ==="
+          cat experiments/registry.json 2>&1 | head -50 || true
+
+      - name: Upload experiment artifacts (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bt2-run-${{ github.run_id }}
+          path: |
+            experiments/runs/${{ github.run_id }}/
+            experiments/registry.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload registry update (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bt2-registry-${{ github.run_id }}
+          path: experiments/registry.json
+          retention-days: 90
+          if-no-files-found: warn
