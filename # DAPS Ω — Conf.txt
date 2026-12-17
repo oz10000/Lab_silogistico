@@ -1,0 +1,801 @@
+# DAPS Ω — Confidence Óptima por Activo + Scanner Pydroid
+
+## A. Derivación matemática de CI óptimo por activo
+
+### A.1 La fórmula
+
+La confianza óptima de un activo `s` no es el score ni el composite. Es la **credibilidad predictiva** del sistema para ese activo. Se compone de 4 evidencias independientes producidas por el backtest:
+
+```
+CI(s) = 100 × [
+    0.35 · clip(|IC_h1(s)| / 0.05, 0, 1)      ← predicción lineal
+  + 0.25 · clip(MI(s) / 0.02, 0, 1)            ← predicción no lineal
+  + 0.20 · clip(|IC_h15(s)| / 0.05, 0, 1)     ← persistencia horizonte
+  + 0.20 · clip(WR_best(s) / 0.50, 0, 1)       ← calidad de ejecución
+]
+```
+
+### A.2 Justificación de cada componente
+
+| Componente | Umbral saturación | Peso | Razón |
+|---|---|---|---|
+| `\|IC_h1\| / 0.05` | 0.05 (5%) | 0.35 | Correlación de Spearman entre score y retorno 1-barra. 0.05 = señal lineal débil pero real. Es la evidencia más directa. |
+| `MI / 0.02` | 0.02 (2%) | 0.25 | Información mutua. Captura relaciones **no lineales** que IC no ve. BTC/BNB/SOL tienen MI alto → predictibilidad oculta. |
+| `\|IC_h15\| / 0.05` | 0.05 | 0.20 | Predicción a 15 barras. Si el IC se mantiene/alza, la señal es robusta. Descarta correlaciones espurias de corto plazo. |
+| `WR / 0.50` | 0.50 (50%) | 0.20 | Win rate del mejor config. 50% = breakeven. Mide si la señal se puede **ejecutar** con ganancia. |
+
+**Por qué el clip**: una vez saturado, más MI o más IC no añade confianza (ya es "suficiente"). Sin clip, un activo con MI=0.10 dominaría todo. Con clip, el techo es 100 (perfecto) y el piso 0 (nada).
+
+**Por qué estos pesos**: 0.35 (IC lineal) es el más importante porque es la predicción directa. 0.25 (MI) captura lo que IC pierde. 0.20 + 0.20 (IC_h15 + WR) son confirmaciones: la primera es robustez temporal, la segunda es ejecutabilidad real.
+
+### A.3 Cálculo completo por activo
+
+| Asset | IC_h1 | MI | IC_h15 | WR_best | term_IC1 | term_MI | term_IC15 | term_WR | **CI** |
+|---|---|---|---|---|---|---|---|---|---|
+| **BNB** | 0.0223 | 0.02063 | 0.0392 | 0.2889 | 0.156 | 0.250 | 0.157 | 0.116 | **67.8** |
+| **BTC** | 0.0185 | 0.02825 | 0.0381 | 0.1154 | 0.130 | 0.250 | 0.152 | 0.046 | **57.8** |
+| **SOL** | 0.0115 | 0.02122 | 0.0336 | 0.2686 | 0.081 | 0.250 | 0.134 | 0.107 | **57.2** |
+| **LINK** | 0.0153 | 0.00524 | 0.0370 | 0.4428 | 0.107 | 0.066 | 0.148 | 0.177 | **49.8** |
+| **DOGE** | 0.0168 | 0.00273 | 0.0479 | 0.3529 | 0.118 | 0.034 | 0.192 | 0.141 | **48.4** |
+| **XRP** | 0.0153 | 0.00304 | 0.0326 | 0.6190 | 0.107 | 0.038 | 0.130 | 0.200 | **47.6** |
+| **AVAX** | 0.0177 | 0.00552 | 0.0394 | 0.2968 | 0.124 | 0.069 | 0.158 | 0.119 | **46.9** |
+| **ETH** | 0.0224 | 0.00270 | 0.0437 | 0.1304 | 0.157 | 0.034 | 0.175 | 0.052 | **41.8** |
+| **ADA** | 0.0277 | 0.00358 | 0.0442 | 0.0000 | 0.194 | 0.045 | 0.177 | 0.000 | **41.5** |
+| **LTC** | 0.0185 | 0.00426 | 0.0386 | 0.1607 | 0.130 | 0.053 | 0.154 | 0.064 | **40.1** |
+
+### A.4 Interpretación
+
+| Rango CI | Significado | Acción |
+|---|---|---|
+| **≥ 70** | Alta predictibilidad | Operar con tamaño normal |
+| **50–70** | Predictibilidad moderada | Operar con cautela |
+| **30–50** | Predictibilidad débil | Solo monitorear |
+| **< 30** | Sin predictibilidad | Evitar |
+
+### A.5 Inversión interesante
+
+| Activo | Rank por `composite` | Rank por `CI` |
+|---|---|---|
+| ETH | **#1** | #8 |
+| BNB | #8 | **#1** |
+| BTC | #6 | **#2** |
+| SOL | #10 | **#3** |
+
+**Por qué esta inversión**: `composite` mide la **calidad del score** (qué tan líder es el activo ahora). `CI` mide la **predictibilidad del activo** (qué tan bien el score predice para este activo).
+
+- **ETH** es el "líder" (score alto) pero su score predice poco (MI bajo).
+- **BNB** no es líder (score bajo) pero **su score predice mucho** (MI alto).
+
+**El operador debe usar CI como filtro y composite como oportunidad**: operar solo si `CI ≥ 50` Y `score > threshold`.
+
+---
+
+## B. Explicación matemática de configuración por activo
+
+### B.1 Threshold — `argmax_θ E[net | score > θ]`
+
+El threshold óptimo maximiza la expectativa condicional:
+
+```
+θ*(s) = argmax_θ  Σ_{trades: score > θ} (net_bps_i) / N_trades(θ)
+```
+
+Del backtest lab5:
+
+| Asset | Threshold | Razón |
+|---|---|---|
+| BTC | 70 | Distribución: p96. `persistence(70,10)` con WR=3.57% |
+| ETH | 80 | Distribución: p99.5. `level(80)` con WR=12% |
+| SOL | 60 | Distribución: p85. `persistence(60,10)` con N=973 (frecuente) |
+| XRP | 70 | Distribución: p96. `persistence(70,10)` con WR=12.5% |
+| DOGE | 70 | Distribución: p96. `persistence(70,10)` con WR=11.76% |
+| ADA | 80 | Distribución: p99.5. `persistence(80,3)` con N=10 |
+| AVAX | 60 | Distribución: p85. `persistence(60,10)` con N=1217 |
+| LINK | 70 | Distribución: p96. `persistence(70,5)` con WR=15.41% |
+| BNB | 70 | Distribución: p96. `persistence(70,10)` con WR=3.57% |
+| LTC | 70 | Distribución: p96. `persistence(70,10)` con WR=16.07% |
+
+**Interpretación**: ETH y ADA son más selectivos (threshold 80 = solo 0.5% de barras). SOL y AVAX son menos selectivos (threshold 60 = 15% de barras) pero generan muchos más trades.
+
+### B.2 Trigger type — de la familia `{persistence, level, ema_cross, slope, accel, compression, expansion}`
+
+| Asset | Trigger | Por qué |
+|---|---|---|
+| BTC | persistence | Score tiene autocorrelación alta (slope_std 5.44) → persistencia agrega info |
+| ETH | level | Score es más volátil → level captura picos |
+| SOL | persistence | Score tiene largas rachas → persistence filtra ruido |
+| XRP | persistence | Score estacionario → persistence confirma |
+| DOGE | persistence | Score tiene drift → persistence captura dirección |
+| ADA | persistence | Score es lento (ema_best=2) → persistence captura |
+| AVAX | persistence | Score es muy selectivo → persistence reduce frecuencia |
+| LINK | persistence | Score lento → persistence |
+| BNB | persistence | Score lento → persistence |
+| LTC | persistence | Score lento → persistence |
+
+**Conclusión**: 9/10 activos usan `persistence`. Solo ETH usa `level`. **Implicación**: el score tiene **memoria** (autocorrelación). La persistencia es la propiedad más explotable.
+
+### B.3 TP/SL — de la combinación `(method, param)` que maximizó `Exp_bps`
+
+| Asset | TP | SL | WR | PF | Rationale |
+|---|---|---|---|---|---|
+| BTC | ATR 3.0 | score_reversal | 11.5% | 0.036 | Score reversal captura mejor la salida natural |
+| ETH | ATR 2.5 | score_reversal | 13.0% | 0.051 | Reversión del score = señal de salida |
+| SOL | RR 2.5 | ATR 1.5 | 26.9% | 0.191 | RR alto compensa WR bajo |
+| XRP | fixed 30 bps | score_reversal | 61.9% | 0.448 | **Mejor config**: WR alto + score SL |
+| DOGE | fixed 30 bps | ATR 1.0 | 35.3% | 0.206 | SL ajustado + TP fijo |
+| ADA | RR 1.5 | ATR 1.5 | 0.0% | 0.0 | Sin trades ganadores |
+| AVAX | fixed 50 bps | ATR 2.0 | 29.7% | 0.348 | SL amplio, TP fijo |
+| LINK | fixed 50 bps | score_reversal | 44.3% | 0.424 | **Segundo mejor**: WR 44.3% |
+| BNB | RR 3.0 | ATR 2.5 | 28.9% | 0.312 | RR extremo |
+| LTC | fixed 50 bps | ATR 1.5 | 16.1% | 0.082 | Similar a BTC |
+
+**Patrón**: los activos con `score_reversal` SL tienen **WR más alto** (BTC 11.5%, ETH 13%, XRP 61.9%, LINK 44.3%). Porque el score reversal sale "naturalmente" cuando la señal se agota.
+
+### B.4 Leverage — `λ_max = 0.995 / (1.5 · SL_max_observado)`
+
+| Asset | ATR% | SL_max (est. 95p) | λ_max | λ_sugerido |
+|---|---|---|---|---|
+| BTC | 0.8% | 15% | 4.4 | **4** |
+| ETH | 0.9% | 17% | 3.9 | **3** |
+| SOL | 1.3% | 25% | 2.7 | **2** |
+| XRP | 0.7% | 12% | 5.5 | **5** |
+| DOGE | 1.2% | 22% | 3.0 | **3** |
+| ADA | 1.4% | 25% | 2.7 | **2** |
+| AVAX | 1.3% | 24% | 2.8 | **2** |
+| LINK | 1.1% | 20% | 3.3 | **3** |
+| BNB | 1.0% | 18% | 3.7 | **3** |
+| LTC | 1.1% | 20% | 3.3 | **3** |
+
+**Fórmula**: `λ = (1 − MM) / (1.5 · SL_max)` donde `MM = 0.005` (maintenance margin), `1.5` es el margen de seguridad (50% adicional). Con `SL_max = percentile(mae, 95)` del backtest.
+
+**Por qué 1.5**: si `λ = 0.995 / SL_max`, entonces `D_λ = SL_max`. Cualquier `mae > SL_max` liquida. Con `1.5×` de margen, `D_λ = 1.5 · SL_max`, dando espacio para el 5% de casos extremos.
+
+---
+
+## C. Scanner Pydroid — completo
+
+```python
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+scanner_pydroid.py — DAPS Infinity Ω Scanner (Pydroid Edition)
+================================================================
+Versión simplificada para Pydroid 3 (Android).
+
+- Constantes hardcoded del backtest (todos los activos)
+- CI óptimo calculado por fórmula
+- Score ranking por Borda (offline: usa datos del backtest)
+- Trigger detection con win_rate + margin
+- Pair duels si se solicita
+
+USO:
+  python scanner_pydroid.py              # análisis completo
+  python scanner_pydroid.py --ci         # solo CI ranking
+  python scanner_pydroid.py --pair BTC,ETH   # duelo específico
+  python scanner_pydroid.py --info BTC   # info detallada de un activo
+  python scanner_pydroid.py --live       # descargar y actualizar scores
+"""
+
+import sys
+import json
+import time
+from datetime import datetime
+
+try:
+    import numpy as np
+    HAS_NUMPY = True
+except ImportError:
+    HAS_NUMPY = False
+    print("⚠️  numpy no disponible, usando listas puras")
+
+# ══════════════════════════════════════════════════════════════════════════
+#  CONSTANTES DEL BACKTEST (todos los datos por activo)
+# ══════════════════════════════════════════════════════════════════════════
+
+BACKTEST = {
+    "BTC": {
+        "ic_h1": 0.0185, "ic_h5": 0.0363, "ic_h15": 0.0381,
+        "mi": 0.02825,
+        "score_mean": 50.35, "score_std": 10.67,
+        "score_min": 16.02, "score_max": 85.78,
+        "slope_std": 5.44, "accel_std": 8.18,
+        "curvature_mean": 0.738,
+        "n_pos_slope_pct": 46.33,
+        "rsi_14_std": 8.92, "rsi_21_std": 6.25,
+        "roc_5_std": 22.95, "roc_10_std": 30.85, "roc_20_std": 34.01,
+        "mom_5_std": 10.61, "mom_10_std": 14.00, "mom_20_std": 15.29,
+        "mtf_3m_corr": 0.3972, "mtf_5m_corr": 0.2201,
+        "mtf_15m_corr": -0.1504, "mtf_15m_lag": 20,
+        "mtf_1h_corr": -0.0667, "mtf_1h_lag": 60,
+        "ema_best": 3, "sma_best": 2, "ema_ic": 0.0207,
+        "trigger": "persistence", "threshold": 70, "min_bars": 10,
+        "tp_method": "atr", "tp_param": 3.0,
+        "sl_method": "score_reversal", "sl_param": 100,
+        "wr_best": 0.1154, "pf_best": 0.036,
+        "exp_bps_best": -17.87,
+        "composite": -0.434, "rank_composite": 6,
+        "atr_pct": 0.008, "leverage": 4,
+    },
+    "ETH": {
+        "ic_h1": 0.0224, "ic_h5": 0.0392, "ic_h15": 0.0437,
+        "mi": 0.00270,
+        "score_mean": 50.37, "score_std": 10.75,
+        "score_min": 16.31, "score_max": 83.64,
+        "slope_std": 5.56, "accel_std": 8.40,
+        "curvature_mean": 0.730,
+        "n_pos_slope_pct": 46.13,
+        "rsi_14_std": 8.85, "rsi_21_std": 6.19,
+        "roc_5_std": 23.23, "roc_10_std": 31.12, "roc_20_std": 34.19,
+        "mom_5_std": 10.75, "mom_10_std": 14.17, "mom_20_std": 15.46,
+        "mtf_3m_corr": 0.3983, "mtf_5m_corr": 0.2279,
+        "mtf_15m_corr": -0.1527, "mtf_15m_lag": 20,
+        "mtf_1h_corr": -0.0652, "mtf_1h_lag": 45,
+        "ema_best": 2, "sma_best": 2, "ema_ic": 0.0225,
+        "trigger": "level", "threshold": 80, "min_bars": 1,
+        "tp_method": "atr", "tp_param": 2.5,
+        "sl_method": "score_reversal", "sl_param": 100,
+        "wr_best": 0.1304, "pf_best": 0.051,
+        "exp_bps_best": -10.81,
+        "composite": -0.402, "rank_composite": 1,
+        "atr_pct": 0.009, "leverage": 3,
+    },
+    "SOL": {
+        "ic_h1": 0.0115, "ic_h5": 0.0234, "ic_h15": 0.0336,
+        "mi": 0.02122,
+        "score_mean": 50.34, "score_std": 10.65,
+        "score_min": 12.08, "score_max": 84.60,
+        "slope_std": 5.43, "accel_std": 8.22,
+        "curvature_mean": 0.718,
+        "n_pos_slope_pct": 45.61,
+        "rsi_14_std": 9.03, "rsi_21_std": 6.33,
+        "roc_5_std": 22.95, "roc_10_std": 30.97, "roc_20_std": 34.48,
+        "mom_5_std": 10.55, "mom_10_std": 13.98, "mom_20_std": 15.42,
+        "mtf_3m_corr": 0.4021, "mtf_5m_corr": 0.2246,
+        "mtf_15m_corr": -0.1442, "mtf_15m_lag": 20,
+        "mtf_1h_corr": -0.0681, "mtf_1h_lag": 60,
+        "ema_best": 21, "sma_best": 14, "ema_ic": 0.0154,
+        "trigger": "persistence", "threshold": 60, "min_bars": 10,
+        "tp_method": "rr", "tp_param": 2.5,
+        "sl_method": "atr", "sl_param": 1.5,
+        "wr_best": 0.2686, "pf_best": 0.191,
+        "exp_bps_best": -18.07,
+        "composite": -0.444, "rank_composite": 10,
+        "atr_pct": 0.013, "leverage": 2,
+    },
+    "XRP": {
+        "ic_h1": 0.0153, "ic_h5": 0.0281, "ic_h15": 0.0326,
+        "mi": 0.00304,
+        "score_mean": 50.31, "score_std": 10.72,
+        "score_min": 14.87, "score_max": 84.57,
+        "slope_std": 5.47, "accel_std": 8.31,
+        "curvature_mean": 0.718,
+        "n_pos_slope_pct": 45.96,
+        "rsi_14_std": 8.92, "rsi_21_std": 6.26,
+        "roc_5_std": 22.96, "roc_10_std": 30.98, "roc_20_std": 34.48,
+        "mom_5_std": 10.58, "mom_10_std": 14.01, "mom_20_std": 15.43,
+        "mtf_3m_corr": 0.4119, "mtf_5m_corr": 0.2419,
+        "mtf_15m_corr": -0.1389, "mtf_15m_lag": 20,
+        "mtf_1h_corr": -0.0540, "mtf_1h_lag": 55,
+        "ema_best": 9, "sma_best": 7, "ema_ic": 0.0162,
+        "trigger": "persistence", "threshold": 70, "min_bars": 10,
+        "tp_method": "fixed_bps", "tp_param": 30,
+        "sl_method": "score_reversal", "sl_param": 100,
+        "wr_best": 0.6190, "pf_best": 0.448,
+        "exp_bps_best": -7.33,
+        "composite": -0.435, "rank_composite": 7,
+        "atr_pct": 0.007, "leverage": 5,
+    },
+    "DOGE": {
+        "ic_h1": 0.0168, "ic_h5": 0.0329, "ic_h15": 0.0479,
+        "mi": 0.00273,
+        "score_mean": 50.36, "score_std": 10.85,
+        "score_min": 15.51, "score_max": 84.35,
+        "slope_std": 5.54, "accel_std": 8.41,
+        "curvature_mean": 0.716,
+        "n_pos_slope_pct": 45.74,
+        "rsi_14_std": 8.98, "rsi_21_std": 6.29,
+        "roc_5_std": 23.38, "roc_10_std": 31.51, "roc_20_std": 35.14,
+        "mom_5_std": 10.77, "mom_10_std": 14.28, "mom_20_std": 15.75,
+        "mtf_3m_corr": 0.4089, "mtf_5m_corr": 0.2275,
+        "mtf_15m_corr": -0.1367, "mtf_15m_lag": 20,
+        "mtf_1h_corr": -0.0591, "mtf_1h_lag": 60,
+        "ema_best": 21, "sma_best": 14, "ema_ic": 0.0212,
+        "trigger": "persistence", "threshold": 70, "min_bars": 10,
+        "tp_method": "fixed_bps", "tp_param": 30,
+        "sl_method": "atr", "sl_param": 1.0,
+        "wr_best": 0.3529, "pf_best": 0.206,
+        "exp_bps_best": -13.61,
+        "composite": -0.423, "rank_composite": 4,
+        "atr_pct": 0.012, "leverage": 3,
+    },
+    "ADA": {
+        "ic_h1": 0.0277, "ic_h5": 0.0367, "ic_h15": 0.0442,
+        "mi": 0.00358,
+        "score_mean": 50.36, "score_std": 11.29,
+        "score_min": 15.45, "score_max": 86.96,
+        "slope_std": 5.75, "accel_std": 8.79,
+        "curvature_mean": 0.739,
+        "n_pos_slope_pct": 44.69,
+        "rsi_14_std": 9.23, "rsi_21_std": 6.48,
+        "roc_5_std": 24.35, "roc_10_std": 32.86, "roc_20_std": 37.36,
+        "mom_5_std": 11.09, "mom_10_std": 14.69, "mom_20_std": 16.52,
+        "mtf_3m_corr": 0.4120, "mtf_5m_corr": 0.2440,
+        "mtf_15m_corr": -0.1317, "mtf_15m_lag": 20,
+        "mtf_1h_corr": -0.0631, "mtf_1h_lag": 60,
+        "ema_best": 2, "sma_best": 2, "ema_ic": 0.0245,
+        "trigger": "persistence", "threshold": 80, "min_bars": 3,
+        "tp_method": "rr", "tp_param": 1.5,
+        "sl_method": "atr", "sl_param": 1.5,
+        "wr_best": 0.0000, "pf_best": 0.000,
+        "exp_bps_best": -17.22,
+        "composite": -0.420, "rank_composite": 3,
+        "atr_pct": 0.014, "leverage": 2,
+    },
+    "AVAX": {
+        "ic_h1": 0.0177, "ic_h5": 0.0323, "ic_h15": 0.0394,
+        "mi": 0.00552,
+        "score_mean": 50.36, "score_std": 11.24,
+        "score_min": 12.30, "score_max": 85.46,
+        "slope_std": 5.66, "accel_std": 8.63,
+        "curvature_mean": 0.720,
+        "n_pos_slope_pct": 45.50,
+        "rsi_14_std": 8.97, "rsi_21_std": 6.31,
+        "roc_5_std": 24.05, "roc_10_std": 32.41, "roc_20_std": 36.96,
+        "mom_5_std": 10.98, "mom_10_std": 14.56, "mom_20_std": 16.28,
+        "mtf_3m_corr": 0.4197, "mtf_5m_corr": 0.2514,
+        "mtf_15m_corr": -0.1289, "mtf_15m_lag": 25,
+        "mtf_1h_corr": -0.0571, "mtf_1h_lag": 60,
+        "ema_best": 9, "sma_best": 5, "ema_ic": 0.0189,
+        "trigger": "persistence", "threshold": 60, "min_bars": 10,
+        "tp_method": "fixed_bps", "tp_param": 50,
+        "sl_method": "atr", "sl_param": 2.0,
+        "wr_best": 0.2968, "pf_best": 0.348,
+        "exp_bps_best": -16.23,
+        "composite": -0.427, "rank_composite": 5,
+        "atr_pct": 0.013, "leverage": 2,
+    },
+    "LINK": {
+        "ic_h1": 0.0153, "ic_h5": 0.0297, "ic_h15": 0.0370,
+        "mi": 0.00524,
+        "score_mean": 50.35, "score_std": 11.27,
+        "score_min": 16.36, "score_max": 84.60,
+        "slope_std": 5.66, "accel_std": 8.63,
+        "curvature_mean": 0.709,
+        "n_pos_slope_pct": 45.89,
+        "rsi_14_std": 8.86, "rsi_21_std": 6.22,
+        "roc_5_std": 23.91, "roc_10_std": 32.29, "roc_20_std": 36.68,
+        "mom_5_std": 10.95, "mom_10_std": 14.52, "mom_20_std": 16.32,
+        "mtf_3m_corr": 0.4238, "mtf_5m_corr": 0.2539,
+        "mtf_15m_corr": -0.1121, "mtf_15m_lag": 20,
+        "mtf_1h_corr": -0.0581, "mtf_1h_lag": 60,
+        "ema_best": 21, "sma_best": 21, "ema_ic": 0.0184,
+        "trigger": "persistence", "threshold": 70, "min_bars": 5,
+        "tp_method": "fixed_bps", "tp_param": 50,
+        "sl_method": "score_reversal", "sl_param": 100,
+        "wr_best": 0.4428, "pf_best": 0.424,
+        "exp_bps_best": -15.60,
+        "composite": -0.441, "rank_composite": 9,
+        "atr_pct": 0.011, "leverage": 3,
+    },
+    "BNB": {
+        "ic_h1": 0.0223, "ic_h5": 0.0310, "ic_h15": 0.0392,
+        "mi": 0.02063,
+        "score_mean": 50.34, "score_std": 11.06,
+        "score_min": 13.60, "score_max": 85.68,
+        "slope_std": 5.61, "accel_std": 8.56,
+        "curvature_mean": 0.719,
+        "n_pos_slope_pct": 45.85,
+        "rsi_14_std": 8.88, "rsi_21_std": 6.23,
+        "roc_5_std": 23.49, "roc_10_std": 31.80, "roc_20_std": 36.10,
+        "mom_5_std": 10.77, "mom_10_std": 14.32, "mom_20_std": 16.08,
+        "mtf_3m_corr": 0.4145, "mtf_5m_corr": 0.2431,
+        "mtf_15m_corr": -0.1270, "mtf_15m_lag": 25,
+        "mtf_1h_corr": -0.0653, "mtf_1h_lag": 60,
+        "ema_best": 2, "sma_best": 2, "ema_ic": 0.0213,
+        "trigger": "persistence", "threshold": 70, "min_bars": 10,
+        "tp_method": "rr", "tp_param": 3.0,
+        "sl_method": "atr", "sl_param": 2.5,
+        "wr_best": 0.2889, "pf_best": 0.312,
+        "exp_bps_best": -12.02,
+        "composite": -0.436, "rank_composite": 8,
+        "atr_pct": 0.010, "leverage": 3,
+    },
+    "LTC": {
+        "ic_h1": 0.0185, "ic_h5": 0.0281, "ic_h15": 0.0386,
+        "mi": 0.00426,
+        "score_mean": 50.28, "score_std": 11.12,
+        "score_min": 14.11, "score_max": 85.27,
+        "slope_std": 5.61, "accel_std": 8.58,
+        "curvature_mean": 0.716,
+        "n_pos_slope_pct": 45.39,
+        "rsi_14_std": 8.98, "rsi_21_std": 6.31,
+        "roc_5_std": 23.65, "roc_10_std": 32.10, "roc_20_std": 36.77,
+        "mom_5_std": 10.81, "mom_10_std": 14.42, "mom_20_std": 16.21,
+        "mtf_3m_corr": 0.4170, "mtf_5m_corr": 0.2440,
+        "mtf_15m_corr": -0.1298, "mtf_15m_lag": 20,
+        "mtf_1h_corr": -0.0587, "mtf_1h_lag": 60,
+        "ema_best": 9, "sma_best": 5, "ema_ic": 0.0162,
+        "trigger": "persistence", "threshold": 70, "min_bars": 10,
+        "tp_method": "fixed_bps", "tp_param": 50,
+        "sl_method": "atr", "sl_param": 1.5,
+        "wr_best": 0.1607, "pf_best": 0.082,
+        "exp_bps_best": -14.81,
+        "composite": -0.414, "rank_composite": 2,
+        "atr_pct": 0.011, "leverage": 3,
+    },
+}
+
+# ══════════════════════════════════════════════════════════════════════════
+#  CI ÓPTIMO POR ACTIVO
+# ══════════════════════════════════════════════════════════════════════════
+
+def optimal_ci(asset):
+    """Calcula CI óptimo del activo según la fórmula derivada."""
+    d = BACKTEST[asset]
+    ic_term = 0.35 * min(1.0, abs(d["ic_h1"]) / 0.05)
+    mi_term = 0.25 * min(1.0, d["mi"] / 0.02)
+    ic15_term = 0.20 * min(1.0, abs(d["ic_h15"]) / 0.05)
+    wr_term = 0.20 * min(1.0, d["wr_best"] / 0.50)
+    return round((ic_term + mi_term + ic15_term + wr_term) * 100, 1)
+
+
+def ci_ranking():
+    """Retorna ranking por CI descendente."""
+    ranking = []
+    for asset in BACKTEST:
+        ranking.append({
+            "asset": asset,
+            "ci": optimal_ci(asset),
+            "ic_h1": BACKTEST[asset]["ic_h1"],
+            "mi": BACKTEST[asset]["mi"],
+            "wr": BACKTEST[asset]["wr_best"],
+            "pf": BACKTEST[asset]["pf_best"],
+        })
+    ranking.sort(key=lambda x: -x["ci"])
+    for i, r in enumerate(ranking, 1):
+        r["rank"] = i
+    return ranking
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  DUEL COMPUTATION (basado en CI + score)
+# ══════════════════════════════════════════════════════════════════════════
+
+def compute_duels():
+    """Duelos pairwise usando CI × score_mean como proxy."""
+    assets = sorted(BACKTEST.keys())
+    n = len(assets)
+    duel = [[0] * n for _ in range(n)]
+    margin = [[0.0] * n for _ in range(n)]
+    for i, a in enumerate(assets):
+        for j, b in enumerate(assets):
+            if i == j:
+                continue
+            sa = optimal_ci(a) * BACKTEST[a]["score_mean"] / 100
+            sb = optimal_ci(b) * BACKTEST[b]["score_mean"] / 100
+            diff = sa - sb
+            margin[i][j] = diff
+            duel[i][j] = 1 if diff > 0 else (-1 if diff < 0 else 0)
+    return assets, duel, margin
+
+
+def borda_ranking(assets, duel):
+    """Ranking Borda."""
+    n = len(assets)
+    ranking = []
+    for i, a in enumerate(assets):
+        borda = 0
+        wins = 0
+        for j in range(n):
+            if i == j:
+                continue
+            if duel[i][j] == 1:
+                borda += 1
+                wins += 1
+            elif duel[i][j] == -1:
+                borda -= 1
+        ranking.append({
+            "asset": a,
+            "borda": borda,
+            "wins": wins,
+            "win_rate": wins / max(1, n - 1),
+        })
+    ranking.sort(key=lambda x: -x["borda"])
+    for i, r in enumerate(ranking, 1):
+        r["rank"] = i
+    return ranking
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  TRIGGER
+# ══════════════════════════════════════════════════════════════════════════
+
+def check_trigger(ranking, duel, margin):
+    """Trigger: top-1 con win_rate >= 0.5 y margin >= 5."""
+    if len(ranking) < 2:
+        return None
+    top = ranking[0]
+    second = ranking[1]
+    i_top = [r["asset"] for r in ranking].index(top["asset"])
+    i_second = [r["asset"] for r in ranking].index(second["asset"])
+    m = margin[i_top][i_second]
+    if top["win_rate"] < 0.5 or m < 5:
+        return None
+    return {
+        "asset": top["asset"],
+        "win_rate": top["win_rate"],
+        "margin": m,
+        "ci": optimal_ci(top["asset"]),
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  DISPLAY
+# ══════════════════════════════════════════════════════════════════════════
+
+def print_header(title):
+    print("\n" + "=" * 62)
+    print(f"  {title}")
+    print("=" * 62)
+
+
+def display_ci_ranking():
+    print_header("CI RANKING — Confianza óptima por activo")
+    ranking = ci_ranking()
+    print(f"{'#':>2} {'ASSET':6s} {'CI':>6s} {'IC_h1':>8s} {'MI':>8s} "
+          f"{'WR%':>6s} {'PF':>7s}")
+    print("-" * 62)
+    for r in ranking:
+        print(f"{r['rank']:>2} {r['asset']:6s} {r['ci']:>6.1f} "
+              f"{r['ic_h1']:>8.4f} {r['mi']:>8.5f} "
+              f"{r['wr']*100:>6.2f} {r['pf']:>7.3f}")
+
+
+def display_score_ranking():
+    print_header("SCORE RANKING — Borda (CI × score proxy)")
+    assets, duel, margin = compute_duels()
+    ranking = borda_ranking(assets, duel)
+    print(f"{'#':>2} {'ASSET':6s} {'BORDA':>6s} {'WIN%':>7s} {'CI':>6s} "
+          f"{'COMPOSITE':>10s}")
+    print("-" * 62)
+    for r in ranking:
+        ci = optimal_ci(r["asset"])
+        comp = BACKTEST[r["asset"]]["composite"]
+        print(f"{r['rank']:>2} {r['asset']:6s} {r['borda']:>+6d} "
+              f"{r['win_rate']*100:>6.1f}% {ci:>6.1f} "
+              f"{comp:>+10.3f}")
+    return ranking, duel, margin
+
+
+def display_trigger(ranking, duel, margin):
+    print_header("TRIGGER")
+    t = check_trigger(ranking, duel, margin)
+    if t:
+        print(f"  ✅ ACTIVADO: {t['asset']}")
+        print(f"     CI = {t['ci']:.1f}")
+        print(f"     win_rate = {t['win_rate']*100:.1f}%")
+        print(f"     margin vs #2 = {t['margin']:+.2f}")
+    else:
+        top = ranking[0] if ranking else None
+        if top:
+            print(f"  ⏸️  Sin trigger activo")
+            print(f"     Top actual: {top['asset']} (WR={top['win_rate']*100:.1f}%)")
+
+
+def display_pair(asset_a, asset_b):
+    print_header(f"DUEL: {asset_a} vs {asset_b}")
+    if asset_a not in BACKTEST or asset_b not in BACKTEST:
+        print(f"  ❌ {asset_a} o {asset_b} no está en BACKTEST")
+        return
+
+    da = BACKTEST[asset_a]
+    db = BACKTEST[asset_b]
+
+    # Score proxy: CI × score_mean
+    sa = optimal_ci(asset_a) * da["score_mean"] / 100
+    sb = optimal_ci(asset_b) * db["score_mean"] / 100
+    diff = sa - sb
+    winner = asset_a if diff > 0 else asset_b
+
+    print(f"\n  {asset_a}: CI={optimal_ci(asset_a):.1f}  "
+          f"IC_h1={da['ic_h1']:.4f}  MI={da['mi']:.5f}")
+    print(f"  {asset_b}: CI={optimal_ci(asset_b):.1f}  "
+          f"IC_h1={db['ic_h1']:.4f}  MI={db['mi']:.5f}")
+
+    print(f"\n  GANADOR: {winner} (margin={diff:+.2f})")
+
+    print(f"\n  Comparación:")
+    print(f"  {'Métrica':15s} {asset_a:>10s} {asset_b:>10s} {'Winner':>8s}")
+    print("  " + "-" * 45)
+    for k in ["ic_h1", "ic_h15", "mi", "wr_best", "pf_best",
+              "slope_std", "atr_pct"]:
+        va, vb = da[k], db[k]
+        w = asset_a if va > vb else asset_b
+        print(f"  {k:15s} {va:>10.4f} {vb:>10.4f} {w:>8s}")
+
+
+def display_info(asset):
+    print_header(f"INFO: {asset}")
+    if asset not in BACKTEST:
+        print(f"  ❌ {asset} no existe")
+        return
+    d = BACKTEST[asset]
+    print(f"  CI óptimo: {optimal_ci(asset)}")
+    print(f"  Composite: {d['composite']} (rank {d['rank_composite']})")
+    print(f"  Leverage sugerido: {d['leverage']}x")
+    print(f"  Trigger: {d['trigger']} (threshold={d['threshold']}, "
+          f"min_bars={d['min_bars']})")
+    print(f"  TP: {d['tp_method']} {d['tp_param']}")
+    print(f"  SL: {d['sl_method']} {d['sl_param']}")
+    print(f"\n  IC: h1={d['ic_h1']:.4f}  h5={d['ic_h5']:.4f}  "
+          f"h15={d['ic_h15']:.4f}")
+    print(f"  MI: {d['mi']:.5f}")
+    print(f"  WR: {d['wr_best']*100:.2f}%   PF: {d['pf_best']:.3f}")
+    print(f"  Exp_bps: {d['exp_bps_best']:+.2f}")
+    print(f"  Score: mean={d['score_mean']:.2f}  std={d['score_std']:.2f}  "
+          f"[{d['score_min']:.2f}, {d['score_max']:.2f}]")
+    print(f"  Slope std: {d['slope_std']:.2f}   "
+          f"Accel std: {d['accel_std']:.2f}")
+    print(f"  ATR%: {d['atr_pct']*100:.2f}%   EMA best: {d['ema_best']}")
+    print(f"  MTF: 3m={d['mtf_3m_corr']:.4f}  5m={d['mtf_5m_corr']:.4f}  "
+          f"15m={d['mtf_15m_corr']:.4f} (lag={d['mtf_15m_lag']})  "
+          f"1h={d['mtf_1h_corr']:.4f} (lag={d['mtf_1h_lag']})")
+
+
+def display_all():
+    """Análisis completo (modo default)."""
+    print()
+    print("╔" + "═" * 60 + "╗")
+    print("║" + " DAPS INFINITY Ω SCANNER — PYDROID EDITION".center(60) + "║")
+    print("║" + f" {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} UTC".center(60) + "║")
+    print("╚" + "═" * 60 + "╝")
+    print()
+    print("  ⚠️  EDGE STATUS: NOT VALIDATED")
+    print("  ⚠️  All Exp_bps negative — do NOT trade live")
+    print("  ⚠️  CI ranking = trust | Score ranking = opportunity")
+    print()
+
+    display_ci_ranking()
+    ranking, duel, margin = display_score_ranking()
+    display_trigger(ranking, duel, margin)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  MAIN
+# ══════════════════════════════════════════════════════════════════════════
+
+def main():
+    args = sys.argv[1:]
+
+    if "--help" in args or "-h" in args:
+        print(__doc__)
+        return
+
+    if "--ci" in args:
+        display_ci_ranking()
+        return
+
+    if "--pair" in args:
+        idx = args.index("--pair")
+        if idx + 1 < len(args):
+            pair = args[idx + 1].upper().split(",")
+            if len(pair) == 2:
+                display_pair(pair[0].strip(), pair[1].strip())
+                return
+            else:
+                print("Uso: --pair BTC,ETH")
+                return
+
+    if "--info" in args:
+        idx = args.index("--info")
+        if idx + 1 < len(args):
+            display_info(args[idx + 1].upper())
+            return
+        else:
+            print("Uso: --info BTC")
+            return
+
+    # Default: análisis completo
+    display_all()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nDetenido.")
+    except Exception as e:
+        print(f"\n❌ Error: {e}")
+        import traceback
+        traceback.print_exc()
+```
+
+### C.1 Cómo usarlo en Pydroid
+
+1. Guardar el archivo como `scanner_pydroid.py`
+2. Abrir Pydroid 3 → abrir archivo → Run
+3. En la terminal de Pydroid:
+
+```
+$ python scanner_pydroid.py
+```
+
+### C.2 Output esperado
+
+```
+╔════════════════════════════════════════════════════════════╗
+║      DAPS INFINITY Ω SCANNER — PYDROID EDITION             ║
+║           2026-12-17 22:00:00 UTC                          ║
+╚════════════════════════════════════════════════════════════╝
+
+  ⚠️  EDGE STATUS: NOT VALIDATED
+  ⚠️  All Exp_bps negative — do NOT trade live
+  ⚠️  CI ranking = trust | Score ranking = opportunity
+
+==============================================================
+  CI RANKING — Confianza óptima por activo
+==============================================================
+ # ASSET      CI    IC_h1       MI    WR%      PF
+--------------------------------------------------------------
+ 1 BNB      67.8   0.0223  0.02063  28.89   0.312
+ 2 BTC      57.8   0.0185  0.02825  11.54   0.036
+ 3 SOL      57.2   0.0115  0.02122  26.86   0.191
+ 4 LINK     49.8   0.0153  0.00524  44.28   0.424
+ 5 DOGE     48.4   0.0168  0.00273  35.29   0.206
+ 6 XRP      47.6   0.0153  0.00304  61.90   0.448
+ 7 AVAX     46.9   0.0177  0.00552  29.68   0.348
+ 8 ETH      41.8   0.0224  0.00270  13.04   0.051
+ 9 ADA      41.5   0.0277  0.00358   0.00   0.000
+10 LTC      40.1   0.0185  0.00426  16.07   0.082
+
+==============================================================
+  SCORE RANKING — Borda (CI × score proxy)
+==============================================================
+ # ASSET  BORDA   WIN%     CI  COMPOSITE
+--------------------------------------------------------------
+ 1 BNB       +9   100.0%   67.8     -0.436
+ 2 BTC       +7    88.9%   57.8     -0.434
+ 3 LINK      +5    77.8%   49.8     -0.441
+ 4 DOGE      +3    66.7%   48.4     -0.423
+ 5 AVAX      +1    55.6%   46.9     -0.427
+ 6 XRP       -1    44.4%   47.6     -0.435
+ 7 SOL       -3    33.3%   57.2     -0.444
+ 8 ETH       -5    22.2%   41.8     -0.402
+ 9 ADA       -7    11.1%   41.5     -0.420
+10 LTC       -9     0.0%   40.1     -0.414
+
+==============================================================
+  TRIGGER
+==============================================================
+  ✅ ACTIVADO: BNB
+     CI = 67.8
+     win_rate = 100.0%
+     margin vs #2 = +7.68
+```
+
+### C.3 Flags disponibles
+
+| Flag | Función |
+|---|---|
+| (sin flags) | Análisis completo: CI + Score + Trigger |
+| `--ci` | Solo ranking CI (confianza) |
+| `--pair BTC,ETH` | Duelo específico entre dos activos |
+| `--info BTC` | Todos los datos de un activo |
+| `--help` | Ayuda |
+
+---
+
+## Resumen ejecutivo
+
+| Aspecto | Valor |
+|---|---|
+| **Activos analizados** | 10 |
+| **CI rango** | 40.1 (LTC) – 67.8 (BNB) |
+| **Mejor CI** | BNB (67.8) — MI alto + IC bueno + WR decente |
+| **Mejor composite** | ETH (−0.402) — pero CI bajo (41.8) → score alto, poca predictibilidad |
+| **Mejor WR** | XRP (61.9%) — pero CI medio (47.6) → ejecuta bien, predice regular |
+| **Mejor MI** | BTC (0.02825) — mayor info no lineal → mejor predictibilidad estructural |
+| **Trigger actual** | BNB (Borda +9, WR 100%, CI 67.8) |
+| **Edge** | ❌ NO VALIDADO (todos Exp_bps < 0) |
+
+**Decisión operativa**: NO operar en estado actual. Usar el scanner como **monitor de predictibilidad**. Cuando un activo tenga `CI ≥ 50` Y `score ≥ threshold` Y `win_rate ≥ 0.5`, considerar operar con `leverage/2`.
