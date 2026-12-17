@@ -1,0 +1,113 @@
+name: Score Laboratory — DAPS Infinity Ω
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: "Símbolos (coma)"
+        default: "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC"
+      days:
+        description: "Días de datos 1m"
+        default: "90"
+      config:
+        description: "Path del config YAML"
+        default: "score_lab.yml"
+      quick:
+        description: "Quick mode [0/1] (menos evals, menos días)"
+        default: "0"
+  push:
+    branches: [main]
+    paths:
+      - "score_lab.py"
+      - "score_lab.yml"
+      - "requirements.txt"
+      - ".github/workflows/score_lab_ci.yml"
+
+jobs:
+  score-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      LAB_SYMBOLS: ${{ github.event.inputs.symbols || 'BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC' }}
+      LAB_DAYS: ${{ github.event.inputs.days || '90' }}
+      LAB_CONFIG: ${{ github.event.inputs.config || 'score_lab.yml' }}
+      LAB_QUICK: ${{ github.event.inputs.quick || '0' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # ─── Cache key sanitizado ───
+      - name: Compute cache key
+        id: cachekey
+        run: |
+          SYMS_SAFE=$(echo "$LAB_SYMBOLS" | tr ',' '-')
+          SAFE_KEY="scorelab-v${SYMS_SAFE}-d${LAB_DAYS}"
+          SAFE_KEY="${SAFE_KEY:0:120}"
+          echo "key=${SAFE_KEY}" >> $GITHUB_OUTPUT
+          echo "→ cache key: ${SAFE_KEY}"
+
+      - name: Cache velas
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: cache/
+          key: ${{ steps.cachekey.outputs.key }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.cachekey.outputs.key }}-
+            scorelab-v
+
+      - name: Self-test (synthetic data, no download)
+        id: selftest
+        run: python score_lab.py --test
+
+      - name: Run Score Laboratory
+        id: lab
+        run: |
+          python score_lab.py \
+            --config "${{ env.LAB_CONFIG }}" \
+            --symbols "${{ env.LAB_SYMBOLS }}" \
+            --days "${{ env.LAB_DAYS }}"
+        continue-on-error: true
+
+      - name: List artifacts
+        if: always()
+        run: |
+          echo "=== experiments/lab ==="
+          ls -la experiments/lab/ 2>&1 || true
+          echo "=== report.md (head) ==="
+          head -50 experiments/lab/report.md 2>&1 || true
+          echo "=== ranking.csv ==="
+          cat experiments/lab/ranking.csv 2>&1 | head -20 || true
+
+      - name: Upload lab artifacts (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: score-lab-${{ github.run_id }}
+          path: |
+            experiments/lab/
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload config snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: score-lab-config-${{ github.run_id }}
+          path: |
+            score_lab.yml
+          retention-days: 90
+          if-no-files-found: warn
