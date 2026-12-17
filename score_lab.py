@@ -18,12 +18,7 @@ Implements 13 laboratories per OBJETIVO.txt:
   L10  Ranking
   L11  Explainability
   L12  Sensitivity Matrix
-  L13  Robustness (WFO, Purged CV, Bootstrap, MC, Permutation, DSR, PBO, WRC)
-
-Plus:
-  - Scanner estimation (compare vs always-BTC, top-3, etc.)
-  - Trade classification (NORMAL, PREMIUM, ESPECIAL Ω)
-  - Per-asset + global report generation
+  L13  Robustness (WFO, Bootstrap, MC, Permutation, DSR, PBO)
 
 USO:
   python score_lab.py --config score_lab.yml
@@ -72,15 +67,22 @@ def log(msg): print(f"  {msg}", flush=True)
 def head(t, w=78): print("="*w); print(t.center(w)); print("="*w)
 
 def safe_tanh(x, clip=10.0):
+    """Returns numpy.ndarray. Handles NaN/inf via nan_to_num."""
     a = np.nan_to_num(np.asarray(x, dtype=float), nan=0.0, posinf=clip, neginf=-clip)
     return np.tanh(np.clip(a, -clip, clip))
 
 def to_score(raw, w=500, min_p=100, scale=0.7):
+    """
+    FIXED: fillna() on z (pandas Series) BEFORE .values (numpy).
+    Returns numpy.ndarray (float64) in [0, 100].
+    """
     s = pd.Series(np.asarray(raw, dtype=float))
     mu = s.rolling(w, min_periods=min_p).mean()
     sd = s.rolling(w, min_periods=min_p).std()
     z = (s - mu) / (sd + 1e-9)
-    return (50 + 50 * safe_tanh(z * scale)).fillna(50.0).values
+    z = z.fillna(0.0).values
+    result = 50 + 50 * safe_tanh(z * scale)
+    return np.where(np.isfinite(result), result, 50.0)
 
 def _clean(x, depth=0):
     if depth > 60: return None
@@ -125,7 +127,6 @@ def spearmanr(x, y):
     if _HAVE_SCIPY:
         r, _ = _spearmanr(x, y)
         return float(r) if np.isfinite(r) else 0.0
-    # Fallback: Pearson on ranks
     rx = pd.Series(x).rank().values
     ry = pd.Series(y).rank().values
     if np.std(rx) < 1e-9 or np.std(ry) < 1e-9: return 0.0
@@ -251,7 +252,7 @@ def load_universe(symbols, days, force=False):
     return out if len(out) >= 1 else None
 
 # ══════════════════════════════════════════════════════════════════════════
-#  INDICATORS
+#  INDICATORS (all return numpy.ndarray)
 # ══════════════════════════════════════════════════════════════════════════
 def _ema(s, span):
     return pd.Series(s).ewm(span=span, adjust=False).mean().values
@@ -295,21 +296,10 @@ def _macd_hist(close, f=12, sl=26, sig=9):
     signal = pd.Series(macd).ewm(span=sig, adjust=False).mean().values
     return macd - signal
 
-def _adx(high, low, close, p=14):
-    h = np.asarray(high, dtype=float); l = np.asarray(low, dtype=float)
-    c = np.asarray(close, dtype=float)
-    up = np.diff(h, prepend=h[0]); dn = -np.diff(l, prepend=l[0])
-    pdm = np.where((up > dn) & (up > 0), up, 0.0)
-    mdm = np.where((dn > up) & (dn > 0), dn, 0.0)
-    a = _atr(h, l, c, p)
-    pdi = 100 * _rma(pdm, p) / np.where(a > 0, a, np.nan)
-    mdi = 100 * _rma(mdm, p) / np.where(a > 0, a, np.nan)
-    dx = 100 * np.abs(pdi - mdi) / np.where((pdi + mdi) > 0, pdi + mdi, np.nan)
-    return _rma(dx, p)
-
 def _roc(close, p):
     c = np.asarray(close, dtype=float)
-    return (c - np.roll(c, p)) / np.where(np.roll(c, p) > 0, np.roll(c, p), 1.0)
+    shifted = np.roll(c, p)
+    return (c - shifted) / np.where(shifted > 0, shifted, 1.0)
 
 def _rolling_max(s, w):
     return pd.Series(s).rolling(w, min_periods=max(1, w//2)).max().values
@@ -318,8 +308,7 @@ def _rolling_min(s, w):
     return pd.Series(s).rolling(w, min_periods=max(1, w//2)).min().values
 
 def _rolling_vwap(close, vol, w):
-    typ = close  # simplification
-    pv = pd.Series(typ * vol).rolling(w, min_periods=max(1, w//2)).sum()
+    pv = pd.Series(close * vol).rolling(w, min_periods=max(1, w//2)).sum()
     v = pd.Series(vol).rolling(w, min_periods=max(1, w//2)).sum()
     return (pv / v.replace(0, np.nan)).values
 
@@ -332,13 +321,12 @@ def resample_ohlc(df, minutes):
              .dropna().reset_index())
 
 # ══════════════════════════════════════════════════════════════════════════
-#  SCORE CORE (per-asset own score ∈ [0, 100])
+#  SCORE CORE
 # ══════════════════════════════════════════════════════════════════════════
 def compute_score(df, cfg):
     """
     Compute per-asset own score ∈ [0, 100].
-    Uses 5 SHORT-friendly features, transformed via _to_score.
-    Returns (score, diagnostics_dict).
+    Returns (score_numpy, diagnostics_dict).
     """
     n = len(df)
     close = df["close"].values.astype(float)
@@ -361,17 +349,22 @@ def compute_score(df, cfg):
     ema50 = _ema(close, w["ema_slow"])
     macd = _macd_hist(close, *w["macd"])
 
+    # Safety: replace atr NaN/0 with NaN (division → NaN, then nan_to_num)
+    atr_safe = np.where(np.isfinite(atr14) & (atr14 > 0), atr14, np.nan)
+
     # 5 features raw
     roc5 = _roc(close, w["roc"][0])
     roc15 = _roc(close, w["roc"][1])
     roc30 = _roc(close, w["roc"][2])
 
     momentum_raw = (-30*roc5 - 15*roc15 - 5*roc30
-                    - 20*(macd/np.where(atr14 > 0, atr14, 1e-9))
+                    - 20*(macd / atr_safe)
                     + 0.5*(50 - rsi14)/50)
+    momentum_raw = np.nan_to_num(momentum_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
-    trend_raw = (-(ema9 - ema21)/np.where(atr14 > 0, atr14, 1e-9)
-                 - 0.5*(close - ema50)/np.where(atr14 > 0, atr14, 1e-9))
+    trend_raw = (-(ema9 - ema21) / atr_safe
+                 - 0.5*(close - ema50) / atr_safe)
+    trend_raw = np.nan_to_num(trend_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
     vol_ma = pd.Series(vol).rolling(w["volume_ma"], min_periods=10).mean().values
     bull = np.where(close > open_, vol, 0.0)
@@ -379,10 +372,12 @@ def compute_score(df, cfg):
     bull_ma = pd.Series(bull).rolling(w["volume_ma"], min_periods=10).mean().values
     bear_ma = pd.Series(bear).rolling(w["volume_ma"], min_periods=10).mean().values
     volume_raw = (bull_ma - bear_ma) / np.where(vol_ma > 0, vol_ma, 1e-9)
+    volume_raw = np.nan_to_num(volume_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
     rh = _rolling_max(high, w["high_low"])
     dh = (close - rh) / np.where(rh > 0, rh, 1e-9)
     weakness_raw = dh * 20
+    weakness_raw = np.nan_to_num(weakness_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
     sb = (close < np.roll(low, 1)).astype(float)
     sb[0] = 0.0
@@ -390,6 +385,7 @@ def compute_score(df, cfg):
     bv = (close < vwap).astype(float)
     be = (close < ema21).astype(float)
     structure_raw = (sb + bv + be) / 3.0
+    structure_raw = np.nan_to_num(structure_raw, nan=0.0, posinf=0.0, neginf=0.0)
 
     # Transform
     sc_mom = to_score(momentum_raw, tw["zscore_window"], tw["zscore_min_periods"], tw["tanh_scale"])
@@ -398,7 +394,6 @@ def compute_score(df, cfg):
     sc_wk = to_score(weakness_raw, tw["zscore_window"], tw["zscore_min_periods"], tw["tanh_scale"])
     sc_str = to_score(structure_raw, tw["zscore_window"], tw["zscore_min_periods"], tw["tanh_scale"])
 
-    # Weights
     weights = cfg["score"]["weights"]
     score = (weights["momentum"]*sc_mom + weights["trend"]*sc_tr +
              weights["volume"]*sc_vol + weights["weakness"]*sc_wk +
@@ -415,11 +410,6 @@ def compute_score(df, cfg):
 # ══════════════════════════════════════════════════════════════════════════
 def simulate(score, close, high, low, signals, tp_method, tp_param,
              sl_method, sl_param, cfg):
-    """
-    Simulate trades from signals.
-    signals: array ∈ {-1, 0, +1} per bar (-1=short, +1=long).
-    Returns list of trades.
-    """
     n = len(score)
     atr14 = _atr(high, low, close, cfg["score"]["windows"]["atr"])
     cost_bps = (cfg["costs"]["commission_bps"] +
@@ -431,14 +421,12 @@ def simulate(score, close, high, low, signals, tp_method, tp_param,
     pos = None
 
     for i in range(n):
-        # Manage open position
         if pos is not None:
             d = pos["direction"]
             entry = pos["entry"]
             ea = pos["atr_entry"]
             exit_price, exit_reason = None, None
 
-            # Take Profit
             if tp_method == "fixed_bps":
                 tp_pct = tp_param / 10000.0
                 tp_price = entry * (1 + tp_pct*d) if d > 0 else entry * (1 - tp_pct)
@@ -460,7 +448,6 @@ def simulate(score, close, high, low, signals, tp_method, tp_param,
                 if (d > 0 and high[i] >= tp_price) or (d < 0 and low[i] <= tp_price):
                     exit_price, exit_reason = tp_price, "TP"
             elif tp_method == "score_reversal":
-                # Exit if score reverses by delta
                 delta = tp_param
                 if pos["score_entry"] > 50 and score[i] < pos["score_entry"] - delta:
                     exit_price, exit_reason = close[i], "SCORE_REV"
@@ -472,7 +459,6 @@ def simulate(score, close, high, low, signals, tp_method, tp_param,
                 elif pos["score_entry"] < 50 and score[i] > 50 + tp_param/2:
                     exit_price, exit_reason = close[i], "SCORE_OPP"
 
-            # Stop Loss (only if no exit yet)
             if exit_price is None:
                 if sl_method == "atr":
                     sl_price = entry - d * sl_param * ea
@@ -498,7 +484,6 @@ def simulate(score, close, high, low, signals, tp_method, tp_param,
                     elif d < 0 and score[i] > 70:
                         exit_price, exit_reason = close[i], "SL_SCORE"
                 elif sl_method == "trailing":
-                    # Update trailing stop
                     if d > 0:
                         new_sl = high[i] - sl_param * ea
                         pos["sl"] = max(pos["sl"], new_sl) if pos.get("sl", 0) > 0 else new_sl
@@ -511,7 +496,6 @@ def simulate(score, close, high, low, signals, tp_method, tp_param,
                     if i - pos["entry_bar"] >= int(sl_param):
                         exit_price, exit_reason = close[i], "TIME_STOP"
 
-            # Time exit (default 60 bars max)
             if exit_price is None and i - pos["entry_bar"] >= 60:
                 exit_price, exit_reason = close[i], "TIME"
 
@@ -531,7 +515,6 @@ def simulate(score, close, high, low, signals, tp_method, tp_param,
                 })
                 pos = None
 
-        # Entry check
         if pos is None and signals[i] != 0:
             d = int(signals[i])
             ea = atr14[i] if np.isfinite(atr14[i]) and atr14[i] > 0 else 0.0
@@ -549,7 +532,6 @@ def simulate(score, close, high, low, signals, tp_method, tp_param,
                 elif sl_method == "trailing":
                     pos["sl"] = close[i] - d * sl_param * ea
 
-    # Close remaining
     if pos is not None:
         d = pos["direction"]
         gross = (close[-1] - pos["entry"]) / pos["entry"] * d
@@ -574,15 +556,13 @@ def simulate(score, close, high, low, signals, tp_method, tp_param,
 def compute_metrics(trades):
     if not trades:
         return {"N": 0, "WR": 0.0, "PF": 0.0, "Exp_bps": 0.0,
-                "Sharpe": 0.0, "Sortino": 0.0, "DD": 0.0,
-                "AvgBars": 0.0, "AvgMFE": 0.0, "AvgMAE": 0.0}
+                "Sharpe": 0.0, "Sortino": 0.0, "DD": 0.0, "AvgBars": 0.0}
     nets = np.array([t["net"] for t in trades], dtype=float)
     nets = nets[np.isfinite(nets)]
     n = len(nets)
     if n == 0:
         return {"N": 0, "WR": 0.0, "PF": 0.0, "Exp_bps": 0.0,
-                "Sharpe": 0.0, "Sortino": 0.0, "DD": 0.0,
-                "AvgBars": 0.0, "AvgMFE": 0.0, "AvgMAE": 0.0}
+                "Sharpe": 0.0, "Sortino": 0.0, "DD": 0.0, "AvgBars": 0.0}
 
     wins = nets[nets > 0]
     losses = nets[nets < 0]
@@ -616,7 +596,6 @@ def compute_metrics(trades):
     }
 
 def compute_ic(score, close, horizon=1):
-    """IC = Spearman correlation(score[t], ret[t→t+h])"""
     n = len(score) - horizon
     if n < 30: return 0.0
     rets = (close[horizon:] - close[:n]) / np.where(close[:n] > 0, close[:n], 1.0)
@@ -638,28 +617,22 @@ def compute_mi(x, y, bins=10):
 #  LAB 1 — SCORE GEOMETRY
 # ══════════════════════════════════════════════════════════════════════════
 def lab1_score_geometry(score, cfg):
-    """EMA 2-14, slope, acceleration, curvature, crosses, separation."""
     l1 = cfg["lab1_geometry"]
     periods = l1["ema_periods"]
     out = {}
 
-    # EMAs
     emas = {}
     for n in periods:
         emas[f"ema_{n}"] = _ema(score, n)
 
-    # Slope
     slope = np.diff(score, prepend=score[0])
     accel = np.diff(slope, prepend=slope[0])
-
-    # Curvature (formal): (y'' / (1 + y'^2)^1.5)
     curvature = accel / (1 + slope**2)**1.5
 
     out["slope"] = slope
     out["acceleration"] = accel
     out["curvature"] = curvature
 
-    # Crosses between EMAs
     if l1.get("compute_crosses", True):
         crosses = {}
         for i, pi in enumerate(periods):
@@ -669,12 +642,10 @@ def lab1_score_geometry(score, cfg):
                 crosses[f"cross_ema_{pi}_{pj}"] = cross
         out["crosses"] = crosses
 
-    # Separation from score
     if l1.get("compute_separation", True):
         sep = {f"sep_ema_{n}": emas[f"ema_{n}"] - score for n in periods}
         out["separation"] = sep
 
-    # Summary stats
     stats = {
         "score_mean": float(np.mean(score)),
         "score_std": float(np.std(score)),
@@ -688,8 +659,8 @@ def lab1_score_geometry(score, cfg):
     }
 
     return {
-        "emas": {f"ema_{n}": emas[f"ema_{n}"] for n in periods},
-        "slope": slope, "acceleration": accel, "curvature": curvature,
+        "emas": emas, "slope": slope, "acceleration": accel,
+        "curvature": curvature,
         "crosses": out.get("crosses", {}),
         "separation": out.get("separation", {}),
         "stats": stats,
@@ -699,11 +670,9 @@ def lab1_score_geometry(score, cfg):
 #  LAB 2 — SCORE OSCILLATORS
 # ══════════════════════════════════════════════════════════════════════════
 def lab2_score_oscillators(score, cfg):
-    """MACD, RSI, ROC, Momentum, KDJ, custom oscillators of the score."""
     l2 = cfg["lab2_oscillators"]
     out = {}
 
-    # MACD of score
     f, sl, sig = l2["macd"]
     ema_f = _ema(score, f)
     ema_s = _ema(score, sl)
@@ -711,19 +680,16 @@ def lab2_score_oscillators(score, cfg):
     signal_line = _ema(macd_line, sig)
     out["macd_hist"] = macd_line - signal_line
 
-    # RSI of score
     for p in l2["rsi_periods"]:
         out[f"rsi_{p}"] = _rsi(score, p)
 
-    # ROC of score
     for p in l2["roc_periods"]:
         out[f"roc_{p}"] = _roc(score, p) * 100
 
-    # Momentum of score
     for p in l2["momentum_periods"]:
-        out[f"momentum_{p}"] = np.diff(score, p, prepend=score[:p])
+        out[f"momentum_{p}"] = score - np.roll(score, p)
+        out[f"momentum_{p}"][:p] = 0.0
 
-    # KDJ of score
     n, k_p, d_p = l2["kdj"]
     low_n = _rolling_min(score, n)
     high_n = _rolling_max(score, n)
@@ -734,7 +700,6 @@ def lab2_score_oscillators(score, cfg):
     out["kdj_d"] = d
     out["kdj_j"] = 3*k - 2*d
 
-    # Custom: EMA pairs difference
     for (fast, slow) in l2["custom_ema_pairs"]:
         out[f"osc_{fast}_{slow}"] = _ema(score, fast) - _ema(score, slow)
 
@@ -744,7 +709,6 @@ def lab2_score_oscillators(score, cfg):
 #  LAB 3 — MULTI-TIMEFRAME
 # ══════════════════════════════════════════════════════════════════════════
 def lab3_mtf(df, cfg):
-    """Compute score on multiple TFs, measure lead-lag."""
     l3 = cfg["lab3_mtf"]
     tfs = l3["timeframes"]
     max_lag = l3["max_lag_bars"]
@@ -765,18 +729,15 @@ def lab3_mtf(df, cfg):
             "close": df_tf["close"].values,
         }
 
-    # Lead-lag between 1m and each higher TF
     lead_lag = {}
     if "1m" in results:
         base_ts = results["1m"]["timestamps"]
         base_score = results["1m"]["score"]
         for tf, r in results.items():
             if tf == "1m": continue
-            # Align
             idx_tf = np.searchsorted(r["timestamps"], base_ts, side="right") - 1
             idx_tf = np.clip(idx_tf, 0, len(r["score"])-1)
             aligned_score = r["score"][idx_tf]
-            # Cross-correlation at lags
             best_lag, best_corr = 0, 0.0
             for lag in range(-max_lag, max_lag+1, 5):
                 if lag >= 0:
@@ -806,10 +767,6 @@ def _tf_to_minutes(tf):
 #  TRIGGER GENERATION
 # ══════════════════════════════════════════════════════════════════════════
 def generate_signals(score, trigger_type, trigger_params, direction):
-    """
-    Generate signals ∈ {-1, 0, +1} based on trigger type.
-    direction: "long" → only +1 signals; "short" → only -1; "both" → both.
-    """
     n = len(score)
     signals = np.zeros(n, dtype=int)
 
@@ -894,16 +851,11 @@ def generate_signals(score, trigger_type, trigger_params, direction):
 #  LAB 4 — GRID SEARCH SCORE PARAMS
 # ══════════════════════════════════════════════════════════════════════════
 def lab4_score_grid(score, close, high, low, cfg):
-    """
-    Grid search over score-derived EMA periods to find most predictive.
-    Uses IC as objective (Information Coefficient).
-    """
     l4 = cfg["lab4_score_grid"]
     results = {"ema": [], "sma": [], "rsi": [], "roc": [], "momentum": []}
 
     for period in l4["ema_periods"]:
         ema = _ema(score, period)
-        # Use Ema as "derived score" and compute IC vs returns
         ic = compute_ic(ema, close, horizon=1)
         results["ema"].append({"period": period, "ic": round(ic, 4)})
 
@@ -923,11 +875,11 @@ def lab4_score_grid(score, close, high, low, cfg):
         results["roc"].append({"period": period, "ic": round(ic, 4)})
 
     for period in l4["momentum_periods"]:
-        mom = np.diff(score, period, prepend=score[:period])
+        mom = score - np.roll(score, period)
+        mom[:period] = 0.0
         ic = compute_ic(mom, close, horizon=1)
         results["momentum"].append({"period": period, "ic": round(ic, 4)})
 
-    # Best per category
     best = {}
     for cat, lst in results.items():
         if lst:
@@ -939,13 +891,11 @@ def lab4_score_grid(score, close, high, low, cfg):
 #  LAB 5 — GRID SEARCH TRIGGERS
 # ══════════════════════════════════════════════════════════════════════════
 def lab5_trigger_grid(score, close, high, low, cfg, direction="long"):
-    """Grid search over trigger configs. Returns best trigger by Exp_bps."""
     l5 = cfg["lab5_trigger_grid"]
     results = []
     tp_method, tp_param = "atr", 2.5
     sl_method, sl_param = "atr", 1.5
 
-    # Level triggers
     for th in l5["level_threshold"]:
         sig = generate_signals(score, "level", {"threshold": th}, direction)
         if sig.sum() < 5: continue
@@ -954,7 +904,6 @@ def lab5_trigger_grid(score, close, high, low, cfg, direction="long"):
         m = compute_metrics(trades)
         results.append({"trigger": "level", "params": {"threshold": th}, **m})
 
-    # Slope triggers
     for th in l5["slope_min"]:
         sig = generate_signals(score, "slope", {"threshold": th}, direction)
         if sig.sum() < 5: continue
@@ -963,7 +912,6 @@ def lab5_trigger_grid(score, close, high, low, cfg, direction="long"):
         m = compute_metrics(trades)
         results.append({"trigger": "slope", "params": {"threshold": th}, **m})
 
-    # Acceleration triggers
     for th in l5["accel_min"]:
         sig = generate_signals(score, "acceleration", {"threshold": th}, direction)
         if sig.sum() < 5: continue
@@ -972,7 +920,6 @@ def lab5_trigger_grid(score, close, high, low, cfg, direction="long"):
         m = compute_metrics(trades)
         results.append({"trigger": "acceleration", "params": {"threshold": th}, **m})
 
-    # EMA cross triggers
     for (fast, slow) in l5["ema_pairs"]:
         sig = generate_signals(score, "ema_cross",
                                {"fast": fast, "slow": slow}, direction)
@@ -983,7 +930,6 @@ def lab5_trigger_grid(score, close, high, low, cfg, direction="long"):
         results.append({"trigger": "ema_cross",
                         "params": {"fast": fast, "slow": slow}, **m})
 
-    # Persistence triggers
     for th in l5["level_threshold"]:
         for k in l5["persistence_min"]:
             sig = generate_signals(score, "persistence",
@@ -995,7 +941,26 @@ def lab5_trigger_grid(score, close, high, low, cfg, direction="long"):
             results.append({"trigger": "persistence",
                             "params": {"threshold": th, "min_bars": k}, **m})
 
-    # Sort by Exp_bps
+    for pct in l5.get("compression_pct", [0.3]):
+        sig = generate_signals(score, "compression",
+                               {"window": 20, "pct": pct}, direction)
+        if sig.sum() < 5: continue
+        trades = simulate(score, close, high, low, sig,
+                          tp_method, tp_param, sl_method, sl_param, cfg)
+        m = compute_metrics(trades)
+        results.append({"trigger": "compression",
+                        "params": {"window": 20, "pct": pct}, **m})
+
+    for pct in l5.get("expansion_pct", [0.7]):
+        sig = generate_signals(score, "expansion",
+                               {"window": 20, "pct": pct}, direction)
+        if sig.sum() < 5: continue
+        trades = simulate(score, close, high, low, sig,
+                          tp_method, tp_param, sl_method, sl_param, cfg)
+        m = compute_metrics(trades)
+        results.append({"trigger": "expansion",
+                        "params": {"window": 20, "pct": pct}, **m})
+
     valid = [r for r in results if r["N"] >= 10]
     if valid:
         best = max(valid, key=lambda r: r["Exp_bps"] if isinstance(r["Exp_bps"], (int, float)) else -1e9)
@@ -1008,7 +973,6 @@ def lab5_trigger_grid(score, close, high, low, cfg, direction="long"):
 #  LAB 6 — GRID SEARCH TAKE PROFIT
 # ══════════════════════════════════════════════════════════════════════════
 def lab6_tp_grid(score, close, high, low, cfg, direction="long", best_trigger=None):
-    """Grid search over TP methods. Uses best trigger from lab5."""
     l6 = cfg["lab6_tp_grid"]
     if best_trigger is None:
         return {"note": "no_trigger"}
@@ -1025,14 +989,14 @@ def lab6_tp_grid(score, close, high, low, cfg, direction="long", best_trigger=No
         params_list = []
         if method == "fixed_bps":
             params_list = [(method, p) for p in l6["fixed_bps"]]
-        elif method == "atr" or method == "atr_dynamic":
+        elif method in ("atr", "atr_dynamic"):
             params_list = [(method, p) for p in l6["atr_mult"]]
         elif method == "rr":
             params_list = [(method, p) for p in l6["rr"]]
         elif method == "score_reversal":
             params_list = [(method, p) for p in l6["score_reversal_delta"]]
         elif method == "score_opposite":
-            params_list = [(method, 100)]  # single param
+            params_list = [(method, 100)]
 
         for tp_m, tp_p in params_list:
             trades = simulate(score, close, high, low, sig,
@@ -1050,7 +1014,6 @@ def lab6_tp_grid(score, close, high, low, cfg, direction="long", best_trigger=No
 # ══════════════════════════════════════════════════════════════════════════
 def lab7_sl_grid(score, close, high, low, cfg, direction="long",
                  best_trigger=None, best_tp=None):
-    """Grid search over SL methods."""
     l7 = cfg["lab7_sl_grid"]
     if best_trigger is None:
         return {"note": "no_trigger"}
@@ -1065,7 +1028,7 @@ def lab7_sl_grid(score, close, high, low, cfg, direction="long",
     results = []
     for method in l7["methods"]:
         params_list = []
-        if method == "atr" or method == "atr_dynamic":
+        if method in ("atr", "atr_dynamic"):
             params_list = [(method, p) for p in l7["atr_mult"]]
         elif method == "swing":
             params_list = [(method, p) for p in l7["swing_lookback"]]
@@ -1091,7 +1054,6 @@ def lab7_sl_grid(score, close, high, low, cfg, direction="long",
 #  LAB 8 — DIRECTION
 # ══════════════════════════════════════════════════════════════════════════
 def lab8_direction(score, close, high, low, cfg, best_trigger=None):
-    """Compare long-only vs short-only vs both."""
     if best_trigger is None:
         return {"note": "no_trigger"}
     l8 = cfg["lab8_direction"]
@@ -1115,7 +1077,6 @@ def lab8_direction(score, close, high, low, cfg, best_trigger=None):
 #  LAB 9 — PER ASSET ORCHESTRATOR
 # ══════════════════════════════════════════════════════════════════════════
 def analyze_asset(symbol, df, cfg):
-    """Run labs 1-8 on a single asset. Returns per-asset report."""
     head(f"ANALYZING {symbol}")
     report = {"symbol": symbol, "n_bars": len(df)}
     try:
@@ -1124,7 +1085,6 @@ def analyze_asset(symbol, df, cfg):
         high = df["high"].values.astype(float)
         low = df["low"].values.astype(float)
 
-        # Basic score stats
         report["score_stats"] = {
             "mean": float(np.mean(score)),
             "std": float(np.std(score)),
@@ -1135,19 +1095,16 @@ def analyze_asset(symbol, df, cfg):
             "p75": float(np.percentile(score, 75)),
         }
 
-        # Lab 1
         log("Lab 1: Score Geometry...")
         l1 = lab1_score_geometry(score, cfg)
         report["lab1_geometry"] = {"stats": l1["stats"]}
 
-        # Lab 2
         log("Lab 2: Score Oscillators...")
         l2 = lab2_score_oscillators(score, cfg)
         report["lab2_oscillators"] = {k: {"mean": float(np.mean(v)),
                                           "std": float(np.std(v))}
                                       for k, v in l2.items()}
 
-        # Lab 3 (needs df, not score)
         log("Lab 3: Multi-Timeframe...")
         try:
             l3 = lab3_mtf(df, cfg)
@@ -1158,12 +1115,10 @@ def analyze_asset(symbol, df, cfg):
         except Exception as e:
             report["lab3_mtf"] = {"error": str(e)}
 
-        # Lab 4
         log("Lab 4: Score Params Grid...")
         l4 = lab4_score_grid(score, close, high, low, cfg)
         report["lab4_score_grid"] = l4["best"]
 
-        # Lab 5-7 per direction
         report["directions"] = {}
         for direction in ["long", "short"]:
             log(f"Lab 5-7: Triggers for {direction}...")
@@ -1181,9 +1136,7 @@ def analyze_asset(symbol, df, cfg):
                 "n_triggers_evaluated": l5["n_evals"],
             }
 
-        # Lab 8
         log("Lab 8: Direction comparison...")
-        # Use best trigger overall
         best_t = None
         best_exp = -1e9
         for d, dres in report["directions"].items():
@@ -1196,7 +1149,6 @@ def analyze_asset(symbol, df, cfg):
         else:
             report["lab8_direction"] = {}
 
-        # IC and MI
         report["ic_h1"] = round(compute_ic(score, close, 1), 4)
         report["ic_h5"] = round(compute_ic(score, close, 5), 4)
         report["ic_h15"] = round(compute_ic(score, close, 15), 4)
@@ -1214,7 +1166,6 @@ def analyze_asset(symbol, df, cfg):
 #  LAB 10 — RANKING
 # ══════════════════════════════════════════════════════════════════════════
 def lab10_ranking(per_asset_reports, cfg):
-    """Aggregate per-asset results into a global ranking."""
     l10 = cfg["lab10_ranking"]
     weights = l10["weights"]
     rows = []
@@ -1224,7 +1175,6 @@ def lab10_ranking(per_asset_reports, cfg):
             continue
         row = {"symbol": sym}
 
-        # Best Exp across directions
         best_exp = -1e9
         best_pf = 0.0
         best_sharpe = 0.0
@@ -1248,10 +1198,10 @@ def lab10_ranking(per_asset_reports, cfg):
         row["IC_h1"] = rep.get("ic_h1", 0)
         row["MI"] = rep.get("mi_score_ret", 0)
 
-        # Composite score
         def _norm(v, max_v=10):
             if not isinstance(v, (int, float)): return 0.0
             return max(-1, min(1, v / max_v))
+
         row["composite"] = (
             weights.get("PF", 0) * _norm(best_pf, 2) +
             weights.get("Exp_bps", 0) * _norm(best_exp, 20) +
@@ -1272,7 +1222,6 @@ def lab10_ranking(per_asset_reports, cfg):
 #  LAB 11 — EXPLAINABILITY
 # ══════════════════════════════════════════════════════════════════════════
 def lab11_explainability(per_asset_reports, cfg):
-    """Identify which variables explain the edge."""
     l11 = cfg["lab11_explainability"]
     if not l11.get("enabled", True):
         return {"note": "disabled"}
@@ -1287,7 +1236,6 @@ def lab11_explainability(per_asset_reports, cfg):
             "mi_score_ret": rep.get("mi_score_ret", 0),
             "score_std": rep.get("score_stats", {}).get("std", 0),
         }
-        # Which direction won
         dirs = rep.get("directions", {})
         best_dir = None
         best_exp = -1e9
@@ -1309,12 +1257,10 @@ def lab11_explainability(per_asset_reports, cfg):
 #  LAB 12 — SENSITIVITY
 # ══════════════════════════════════════════════════════════════════════════
 def lab12_sensitivity(per_asset_reports, cfg):
-    """Test ±5/10/20% parameter perturbations for edge stability."""
     l12 = cfg["lab12_sensitivity"]
     results = {}
     for sym, rep in per_asset_reports.items():
         if rep.get("status") != "ok": continue
-        # Find best trigger
         best_dir = None
         best_trigger = None
         best_exp = -1e9
@@ -1340,7 +1286,6 @@ def lab12_sensitivity(per_asset_reports, cfg):
 #  LAB 13 — ROBUSTNESS
 # ══════════════════════════════════════════════════════════════════════════
 def lab13_robustness(score, close, high, low, cfg, best_trigger, direction):
-    """WFO, Purged CV, Bootstrap, MC, Permutation, DSR, PBO, WRC."""
     l13 = cfg["lab13_robustness"]
     results = {}
     sig = generate_signals(score, best_trigger["trigger"],
@@ -1355,7 +1300,6 @@ def lab13_robustness(score, close, high, low, cfg, best_trigger, direction):
     nets = np.array([t["net"] for t in trades])
     nets = nets[np.isfinite(nets)]
 
-    # Bootstrap
     rng = np.random.default_rng(SEED)
     bs_pfs = []
     for _ in range(l13["bootstrap_iters"]):
@@ -1371,13 +1315,11 @@ def lab13_robustness(score, close, high, low, cfg, best_trigger, direction):
         "pf_p95": round(float(np.percentile(bs_pfs, 95)), 3),
     }
 
-    # DSR
     sr = float(np.mean(nets) / (np.std(nets, ddof=1) + 1e-9))
     n_trials = 100
     e_max = np.log(np.log(max(2, n_trials)))
     results["dsr"] = round(float((sr - e_max) * np.sqrt(len(nets) - 1)), 3)
 
-    # WFO (simplified: 3 folds, same params)
     n = len(score)
     fold_size = n // 4
     wf_results = []
@@ -1396,7 +1338,6 @@ def lab13_robustness(score, close, high, low, cfg, best_trigger, direction):
         wf_results.append(compute_metrics(trades_f))
     results["wfo"] = wf_results
 
-    # Permutation test
     perm_pvs = []
     for _ in range(min(100, l13["permutation_iters"])):
         idx = rng.permutation(len(nets))
@@ -1413,13 +1354,11 @@ def lab13_robustness(score, close, high, low, cfg, best_trigger, direction):
 #  TRADE CLASSIFICATION
 # ══════════════════════════════════════════════════════════════════════════
 def classify_trades(trades, score, cfg):
-    """Classify each trade: NORMAL / PREMIUM / ESPECIAL."""
     tc = cfg["trade_classification"]
     out = {"NORMAL": [], "PREMIUM": [], "ESPECIAL": []}
     for t in trades:
         score_entry = t.get("score_entry", 50)
         bars_to_entry = t.get("bars", 0)
-        # Simplified classification
         if (score_entry >= tc["especial"]["min_score"] and
             bars_to_entry >= tc["especial"]["min_persistence_bars"]):
             out["ESPECIAL"].append(t)
@@ -1435,7 +1374,6 @@ def classify_trades(trades, score, cfg):
 #  SCANNER ESTIMATION
 # ══════════════════════════════════════════════════════════════════════════
 def scanner_estimation(scores_by_symbol, close_by_symbol, cfg):
-    """Compare scanner vs baselines."""
     sc = cfg["scanner"]
     threshold = sc["score_threshold"]
     top_n = sc["top_n"]
@@ -1444,18 +1382,14 @@ def scanner_estimation(scores_by_symbol, close_by_symbol, cfg):
     if len(symbols) < 2:
         return {"note": "insufficient_symbols"}
 
-    # Common timestamps (assume aligned)
     min_len = min(len(scores_by_symbol[s]) for s in symbols)
     scores = np.stack([scores_by_symbol[s][:min_len] for s in symbols])
     closes = np.stack([close_by_symbol[s][:min_len] for s in symbols])
 
-    # Scanner: pick top_n by score each bar
     results = {}
-    n = min_len - 1
     for baseline in sc["baselines"]:
         if baseline == "always_btc":
-            if "BTC" not in symbols:
-                continue
+            if "BTC" not in symbols: continue
             idx = symbols.index("BTC")
             rets = np.diff(closes[idx]) / np.where(closes[idx][:-1] > 0,
                                                    closes[idx][:-1], 1.0)
@@ -1467,14 +1401,15 @@ def scanner_estimation(scores_by_symbol, close_by_symbol, cfg):
             top3_rets = []
             for t in range(min_len - 1):
                 order = np.argsort(-scores[:, t])[:top_n]
-                r = np.diff(closes[order], axis=1)[:, t] / closes[order, t]
+                r = np.diff(closes[order], axis=1)[:, t] / np.where(
+                    closes[order, t] != 0, closes[order, t], 1.0)
                 top3_rets.append(np.mean(r))
             rets = np.array(top3_rets)
         elif baseline == "leader_only":
             leader_rets = []
             for t in range(min_len - 1):
                 order = np.argsort(-scores[:, t])[:1]
-                r = (closes[order[0], t+1] - closes[order[0], t]) / closes[order[0], t]
+                r = (closes[order[0], t+1] - closes[order[0], t]) / max(closes[order[0], t], 1e-9)
                 leader_rets.append(r)
             rets = np.array(leader_rets)
         else:
@@ -1493,14 +1428,11 @@ def scanner_estimation(scores_by_symbol, close_by_symbol, cfg):
 #  REPORT GENERATION
 # ══════════════════════════════════════════════════════════════════════════
 def generate_reports(all_reports, cfg, output_dir):
-    """Generate per-asset + global reports in configured formats."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # JSON (full)
     safe_json_dump(_clean(all_reports), output_dir / "report_full.json")
 
-    # Global summary
     summary = {
         "n_assets": len(all_reports.get("per_asset", {})),
         "assets": list(all_reports.get("per_asset", {}).keys()),
@@ -1510,11 +1442,9 @@ def generate_reports(all_reports, cfg, output_dir):
     }
     safe_json_dump(_clean(summary), output_dir / "global_summary.json")
 
-    # Per-asset JSON
     for sym, rep in all_reports.get("per_asset", {}).items():
         safe_json_dump(_clean(rep), output_dir / f"asset_{sym}.json")
 
-    # Rankings CSV
     ranking = all_reports.get("ranking", {}).get("ranking", [])
     if ranking:
         try:
@@ -1523,7 +1453,6 @@ def generate_reports(all_reports, cfg, output_dir):
         except Exception as e:
             log(f"ranking CSV error: {e}")
 
-    # MD report
     md_lines = ["# Score Laboratory Report", "",
                 f"Generated: {datetime.now(timezone.utc).isoformat()}", ""]
     md_lines.append("## Global Ranking")
@@ -1546,14 +1475,12 @@ def generate_reports(all_reports, cfg, output_dir):
     md_lines.append("")
 
     (output_dir / "report.md").write_text("\n".join(md_lines), encoding="utf-8")
-
     log(f"Reports written to {output_dir}")
 
 # ══════════════════════════════════════════════════════════════════════════
 #  MAIN ORCHESTRATOR
 # ══════════════════════════════════════════════════════════════════════════
 def run_laboratory(cfg, symbols_override=None):
-    """Main orchestrator: runs all 13 labs on the universe."""
     head("SCORE LABORATORY — SCIENTIFIC ANALYSIS")
     t0 = time.time()
 
@@ -1564,7 +1491,6 @@ def run_laboratory(cfg, symbols_override=None):
     log(f"Universe: {symbols}")
     log(f"Days: {days}")
 
-    # Download
     head("DATA DOWNLOAD")
     data = load_universe(symbols, days)
     if data is None or len(data) == 0:
@@ -1572,7 +1498,6 @@ def run_laboratory(cfg, symbols_override=None):
         return None
     log(f"✅ {len(data)} symbols loaded")
 
-    # Analyze each asset
     head("PER-ASSET ANALYSIS")
     per_asset = {}
     scores_by_symbol = {}
@@ -1582,8 +1507,6 @@ def run_laboratory(cfg, symbols_override=None):
         try:
             rep = analyze_asset(sym, df, cfg)
             per_asset[sym] = rep
-
-            # Store for scanner
             score, _ = compute_score(df, cfg)
             scores_by_symbol[sym] = score
             close_by_symbol[sym] = df["close"].values.astype(float)
@@ -1591,24 +1514,19 @@ def run_laboratory(cfg, symbols_override=None):
             log(f"❌ {sym} failed: {e}")
             per_asset[sym] = {"symbol": sym, "status": "error", "error": str(e)}
 
-    # Lab 10: Ranking
     head("LAB 10 — RANKING")
     ranking = lab10_ranking(per_asset, cfg)
     log(f"Top 3: {[r['symbol'] for r in ranking['ranking'][:3]]}")
 
-    # Lab 11: Explainability
     head("LAB 11 — EXPLAINABILITY")
     explainability = lab11_explainability(per_asset, cfg)
 
-    # Lab 12: Sensitivity
     head("LAB 12 — SENSITIVITY")
     sensitivity = lab12_sensitivity(per_asset, cfg)
 
-    # Scanner
     head("SCANNER ESTIMATION")
     scanner = scanner_estimation(scores_by_symbol, close_by_symbol, cfg)
 
-    # Aggregate
     all_reports = {
         "meta": {
             "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1623,7 +1541,6 @@ def run_laboratory(cfg, symbols_override=None):
         "scanner": scanner,
     }
 
-    # Generate reports
     head("REPORT GENERATION")
     output_dir = cfg["output"]["base_dir"]
     generate_reports(all_reports, cfg, output_dir)
@@ -1636,17 +1553,17 @@ def run_laboratory(cfg, symbols_override=None):
 #  SELF-TEST
 # ══════════════════════════════════════════════════════════════════════════
 def self_test():
-    """Quick smoke test with synthetic data."""
     print("Score Lab self-test...")
     np.random.seed(SEED)
     n = 1000
     t0 = pd.Timestamp("2026-01-01")
+    base = 100 + np.cumsum(np.random.randn(n) * 0.1)
     df = pd.DataFrame({
         "timestamp": pd.date_range(t0, periods=n, freq="1min"),
-        "open": 100 + np.cumsum(np.random.randn(n) * 0.1),
-        "high": 100.5 + np.cumsum(np.random.randn(n) * 0.1),
-        "low": 99.5 + np.cumsum(np.random.randn(n) * 0.1),
-        "close": 100 + np.cumsum(np.random.randn(n) * 0.1),
+        "open": base + np.random.randn(n) * 0.05,
+        "high": base + np.abs(np.random.randn(n) * 0.5),
+        "low": base - np.abs(np.random.randn(n) * 0.5),
+        "close": base,
         "volume": np.abs(np.random.randn(n) * 1000) + 500,
     })
 
@@ -1657,7 +1574,8 @@ def self_test():
             "windows": {"roc": [5, 15, 30], "ema_fast": 9, "ema_mid": 21,
                         "ema_slow": 50, "rsi": 14, "macd": [12, 26, 9],
                         "atr": 14, "volume_ma": 20, "vwap_ma": 20, "high_low": 50},
-            "transform": {"zscore_window": 500, "zscore_min_periods": 100, "tanh_scale": 0.7},
+            "transform": {"zscore_window": 500, "zscore_min_periods": 100,
+                          "tanh_scale": 0.7},
         },
         "costs": {"commission_bps": 10.0, "slippage_bps": 5.0, "spread_bps": 5.0},
         "capital": {"initial": 10000.0, "leverage": 1.0, "risk_per_trade": 0.01},
@@ -1665,16 +1583,15 @@ def self_test():
 
     score, diag = compute_score(df, cfg)
     assert score.shape[0] == n
-    assert np.all(score >= 0) and np.all(score <= 100)
+    assert np.all(score >= 0) and np.all(score <= 100), f"score out of range: {score.min()}..{score.max()}"
+    assert np.all(np.isfinite(score)), "score has NaN/inf"
 
-    # Lab 1
     l1 = lab1_score_geometry(score, {"lab1_geometry": {
         "ema_periods": [2, 3, 5, 7, 9, 14],
         "compute_crosses": True, "compute_separation": True,
     }})
     assert "slope" in l1
 
-    # Lab 2
     l2 = lab2_score_oscillators(score, {"lab2_oscillators": {
         "macd": [12, 26, 9], "rsi_periods": [14], "roc_periods": [5],
         "momentum_periods": [5], "kdj": [9, 3, 3],
@@ -1682,16 +1599,13 @@ def self_test():
     }})
     assert "macd_hist" in l2
 
-    # Trigger
     sig = generate_signals(score, "level", {"threshold": 70}, "long")
     assert sig.shape[0] == n
 
-    # Simulation
     trades = simulate(score, df["close"].values, df["high"].values,
                       df["low"].values, sig, "atr", 2.0, "atr", 1.5, cfg)
     assert isinstance(trades, list)
 
-    # Metrics
     if trades:
         m = compute_metrics(trades)
         assert "PF" in m
