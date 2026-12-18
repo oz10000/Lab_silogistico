@@ -2,7 +2,7 @@
 # .github/workflows/daps_infinity_ci.yml
 # DAPS INFINITY Ω — CI/CD
 # ============================================================
-# Rutas del proyecto:
+# Rutas:
 #   Código:        daps_infinity.py
 #   Config:        daps_infinity.yml
 #   Requirements:  requirements.txt
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       symbols:
-        description: "Símbolos (coma). Vacío = auto Top 20 por volumen"
+        description: "Símbolos (coma). Vacío = usar YAML"
         required: false
         default: ""
       days:
@@ -29,7 +29,7 @@ on:
         required: false
         default: "daps_infinity.yml"
       quick:
-        description: "Quick mode [0/1] — menos días"
+        description: "Quick mode [0/1]"
         required: false
         default: "0"
   push:
@@ -76,18 +76,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verify project files
+      - name: Verify project files (fail-fast)
         run: |
           echo "=== Verificando rutas ==="
-          for f in "$PY_FILE" "$YML_FILE" "$REQ_FILE" "$WORKFLOW_FILE"; do
+          MISSING=0
+          for f in "$PY_FILE" "$YML_FILE"; do
             if [ -f "$f" ]; then
               echo "OK   $f"
             else
               echo "MISS $f"
+              MISSING=1
+            fi
+          done
+          for f in "$REQ_FILE" "$WORKFLOW_FILE"; do
+            if [ -f "$f" ]; then
+              echo "OK   $f"
+            else
+              echo "WARN $f (no crítico)"
             fi
           done
           echo "=== Raíz ==="
           ls -la
+          if [ "$MISSING" = "1" ]; then
+            echo "ERROR: faltan archivos críticos ($PY_FILE / $YML_FILE)"
+            exit 1
+          fi
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -109,7 +122,7 @@ jobs:
       - name: Compute cache key
         id: cachekey
         run: |
-          SYMS="${LAB_SYMBOLS:-AUTO20}"
+          SYMS="${LAB_SYMBOLS:-YAML}"
           SYMS_SAFE=$(echo "$SYMS" | tr ',' '-' | tr -cd 'A-Za-z0-9-_')
           SAFE_KEY="daps-v2-${SYMS_SAFE}-d${LAB_DAYS}"
           SAFE_KEY="${SAFE_KEY:0:120}"
@@ -142,7 +155,6 @@ jobs:
           fi
           echo "Ejecutando: python $PY_FILE $ARGS"
           python "$PY_FILE" $ARGS
-        continue-on-error: true
 
       - name: List artifacts
         if: always()
@@ -196,7 +208,7 @@ jobs:
           echo "- Cache: \`$CACHE_DIR/\`" >> "$SUMMARY_FILE"
           echo "" >> "$SUMMARY_FILE"
           echo "**Parámetros:**" >> "$SUMMARY_FILE"
-          echo "- Symbols: \`${LAB_SYMBOLS:-auto Top 20}\`" >> "$SUMMARY_FILE"
+          echo "- Symbols: \`${LAB_SYMBOLS:-usa YAML}\`" >> "$SUMMARY_FILE"
           echo "- Days: \`$LAB_DAYS\`" >> "$SUMMARY_FILE"
           echo "- Quick: \`$LAB_QUICK\`" >> "$SUMMARY_FILE"
           echo "" >> "$SUMMARY_FILE"
