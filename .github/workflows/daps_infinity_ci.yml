@@ -1,20 +1,19 @@
 # ============================================================
-# .github/workflows/score_lab_ci.yml
+# .github/workflows/daps_infinity_ci.yml
 # DAPS INFINITY Ω — CI/CD
 # ============================================================
-# Rutas del proyecto (explícitas):
-#   - Código:        daps_infinity.py
-#   - Config:        daps_infinity.yml
-#   - Requirements:  requirements.txt
-#   - Cache velas:   cache/
-#   - Salida:        experiments/daps_infinity/
-#   - Workflow:      .github/workflows/score_lab_ci.yml
+# Rutas del proyecto:
+#   Código:        daps_infinity.py
+#   Config:        daps_infinity.yml
+#   Requirements:  requirements.txt
+#   Cache velas:   cache/
+#   Salida:        experiments/daps_infinity/
+#   Workflow:      .github/workflows/daps_infinity_ci.yml
 # ============================================================
 
 name: DAPS Infinity Ω — Score Laboratory CI
 
 on:
-  # ─── Manual ───
   workflow_dispatch:
     inputs:
       symbols:
@@ -30,33 +29,27 @@ on:
         required: false
         default: "daps_infinity.yml"
       quick:
-        description: "Quick mode [0/1] — menos evals, menos días"
+        description: "Quick mode [0/1] — menos días"
         required: false
         default: "0"
-
-  # ─── Push a main ───
   push:
     branches: [main]
     paths:
       - "daps_infinity.py"
       - "daps_infinity.yml"
       - "requirements.txt"
-      - ".github/workflows/score_lab_ci.yml"
-
-  # ─── PR a main ───
+      - ".github/workflows/daps_infinity_ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "daps_infinity.py"
       - "daps_infinity.yml"
       - "requirements.txt"
-      - ".github/workflows/score_lab_ci.yml"
+      - ".github/workflows/daps_infinity_ci.yml"
 
-# ─── Permisos mínimos ───
 permissions:
   contents: read
 
-# ─── Evitar ejecuciones concurrentes duplicadas ───
 concurrency:
   group: daps-infinity-${{ github.ref }}
   cancel-in-progress: true
@@ -68,30 +61,21 @@ jobs:
     timeout-minutes: 360
 
     env:
-      # Rutas explícitas
       PY_FILE: "daps_infinity.py"
       YML_FILE: "daps_infinity.yml"
       REQ_FILE: "requirements.txt"
       CACHE_DIR: "cache"
       OUTPUT_DIR: "experiments/daps_infinity"
-      WORKFLOW_FILE: ".github/workflows/score_lab_ci.yml"
-
-      # Parámetros de ejecución
+      WORKFLOW_FILE: ".github/workflows/daps_infinity_ci.yml"
       LAB_SYMBOLS: ${{ github.event.inputs.symbols || '' }}
       LAB_DAYS: ${{ github.event.inputs.days || '90' }}
       LAB_CONFIG: ${{ github.event.inputs.config || 'daps_infinity.yml' }}
       LAB_QUICK: ${{ github.event.inputs.quick || '0' }}
 
     steps:
-      # ────────────────────────────────────────────────────────
-      # 1. Checkout
-      # ────────────────────────────────────────────────────────
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ────────────────────────────────────────────────────────
-      # 2. Verificar estructura del repo
-      # ────────────────────────────────────────────────────────
       - name: Verify project files
         run: |
           echo "=== Verificando rutas ==="
@@ -102,12 +86,9 @@ jobs:
               echo "MISS $f"
             fi
           done
-          echo "=== Estructura raíz ==="
+          echo "=== Raíz ==="
           ls -la
 
-      # ────────────────────────────────────────────────────────
-      # 3. Python 3.11 + cache pip
-      # ────────────────────────────────────────────────────────
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -115,9 +96,6 @@ jobs:
           cache: pip
           cache-dependency-path: ${{ env.REQ_FILE }}
 
-      # ────────────────────────────────────────────────────────
-      # 4. Instalar dependencias
-      # ────────────────────────────────────────────────────────
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -128,9 +106,6 @@ jobs:
             pip install numpy pandas scipy pyyaml requests
           fi
 
-      # ────────────────────────────────────────────────────────
-      # 5. Cache velas (key sanitizado)
-      # ────────────────────────────────────────────────────────
       - name: Compute cache key
         id: cachekey
         run: |
@@ -151,31 +126,24 @@ jobs:
             ${{ steps.cachekey.outputs.key }}-
             daps-v2-
 
-      # ────────────────────────────────────────────────────────
-      # 6. Self-test (datos sintéticos, sin red)
-      # ────────────────────────────────────────────────────────
       - name: Self-test
-        id: selftest
-        run: |
-          python "$PY_FILE" --test
+        run: python "$PY_FILE" --test
 
-      # ────────────────────────────────────────────────────────
-      # 7. Ejecutar laboratorio
-      # ────────────────────────────────────────────────────────
       - name: Run DAPS Infinity
-        id: lab
         run: |
-          ARGS="--config ${{ env.LAB_CONFIG }} --days ${{ env.LAB_DAYS }}"
-          if [ -n "${{ env.LAB_SYMBOLS }}" ]; then
-            ARGS="$ARGS --symbols ${{ env.LAB_SYMBOLS }}"
+          DAYS="$LAB_DAYS"
+          if [ "$LAB_QUICK" = "1" ]; then
+            DAYS="7"
+            echo "Quick mode: days=$DAYS"
+          fi
+          ARGS="--config $LAB_CONFIG --days $DAYS"
+          if [ -n "$LAB_SYMBOLS" ]; then
+            ARGS="$ARGS --symbols $LAB_SYMBOLS"
           fi
           echo "Ejecutando: python $PY_FILE $ARGS"
           python "$PY_FILE" $ARGS
         continue-on-error: true
 
-      # ────────────────────────────────────────────────────────
-      # 8. Listar artefactos generados
-      # ────────────────────────────────────────────────────────
       - name: List artifacts
         if: always()
         run: |
@@ -187,88 +155,60 @@ jobs:
           echo ""
           echo "=== report.md (head) ==="
           head -80 "$OUTPUT_DIR/report.md" 2>&1 || true
-          echo ""
-          echo "=== global_summary.json (indicator_name) ==="
-          if [ -f "$OUTPUT_DIR/global_summary.json" ]; then
-            python -c "
-import json
-with open('$OUTPUT_DIR/global_summary.json') as f:
-    d = json.load(f)
-print('indicator_name:', d.get('indicator_name'))
-print('n_assets:', d.get('n_assets'))
-print('assets:', d.get('assets'))
-" 2>&1 || true
-          fi
 
-      # ────────────────────────────────────────────────────────
-      # 9. Upload artefactos (siempre)
-      # ────────────────────────────────────────────────────────
       - name: Upload lab artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: daps-infinity-${{ github.run_id }}
-          path: |
-            ${{ env.OUTPUT_DIR }}/
+          path: ${{ env.OUTPUT_DIR }}/
           retention-days: 90
           if-no-files-found: warn
 
-      # ────────────────────────────────────────────────────────
-      # 10. Upload config snapshot
-      # ────────────────────────────────────────────────────────
       - name: Upload config snapshot
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: daps-infinity-config-${{ github.run_id }}
-          path: |
-            ${{ env.YML_FILE }}
+          path: ${{ env.YML_FILE }}
           retention-days: 90
           if-no-files-found: warn
 
-      # ────────────────────────────────────────────────────────
-      # 11. Upload cache velas (para reutilizar en runs futuros)
-      # ────────────────────────────────────────────────────────
       - name: Upload cache
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: daps-infinity-cache-${{ github.run_id }}
-          path: |
-            ${{ env.CACHE_DIR }}/
+          path: ${{ env.CACHE_DIR }}/
           retention-days: 7
           if-no-files-found: ignore
 
-      # ────────────────────────────────────────────────────────
-      # 12. Job summary
-      # ────────────────────────────────────────────────────────
       - name: Write job summary
         if: always()
         run: |
-          {
-            echo "## DAPS INFINITY Ω — Run Summary"
-            echo ""
-            echo "**Rutas usadas:**"
-            echo "- Código: \`$PY_FILE\`"
-            echo "- Config: \`$YML_FILE\`"
-            echo "- Salida: \`$OUTPUT_DIR/\`"
-            echo "- Cache: \`$CACHE_DIR/\`"
-            echo ""
-            echo "**Parámetros:**"
-            echo "- Symbols: \`${LAB_SYMBOLS:-auto Top 20}\`"
-            echo "- Days: \`$LAB_DAYS\`"
-            echo "- Quick: \`$LAB_QUICK\`"
-            echo ""
-            if [ -f "$OUTPUT_DIR/ranking.csv" ]; then
-              echo "**Ranking (top 10):**"
-              echo ""
-              echo "| Rank | Symbol | Composite | Exp_bps | PF | WR | Sharpe | DD | CAGR | N |"
-              echo "|------|--------|-----------|---------|----|----|--------|----|------|---|"
-              head -11 "$OUTPUT_DIR/ranking.csv" | tail -10 | \
-                awk -F',' '{printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", $9, $1, $8, $2, $3, $9, $4, $11, $13, $6}'
-              echo ""
-            fi
-            if [ -f "$OUTPUT_DIR/global_summary.json" ]; then
-              echo "**Indicator Name:** \`$(python -c "import json; print(json.load(open('$OUTPUT_DIR/global_summary.json')).get('indicator_name','N/A'))" 2>/dev/null || echo N/A)\`"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          SUMMARY_FILE="$GITHUB_STEP_SUMMARY"
+          echo "## DAPS INFINITY Ω — Run Summary" >> "$SUMMARY_FILE"
+          echo "" >> "$SUMMARY_FILE"
+          echo "**Rutas:**" >> "$SUMMARY_FILE"
+          echo "- Código: \`$PY_FILE\`" >> "$SUMMARY_FILE"
+          echo "- Config: \`$YML_FILE\`" >> "$SUMMARY_FILE"
+          echo "- Salida: \`$OUTPUT_DIR/\`" >> "$SUMMARY_FILE"
+          echo "- Cache: \`$CACHE_DIR/\`" >> "$SUMMARY_FILE"
+          echo "" >> "$SUMMARY_FILE"
+          echo "**Parámetros:**" >> "$SUMMARY_FILE"
+          echo "- Symbols: \`${LAB_SYMBOLS:-auto Top 20}\`" >> "$SUMMARY_FILE"
+          echo "- Days: \`$LAB_DAYS\`" >> "$SUMMARY_FILE"
+          echo "- Quick: \`$LAB_QUICK\`" >> "$SUMMARY_FILE"
+          echo "" >> "$SUMMARY_FILE"
+          if [ -f "$OUTPUT_DIR/ranking.csv" ]; then
+            echo "**Ranking (top 10):**" >> "$SUMMARY_FILE"
+            echo "" >> "$SUMMARY_FILE"
+            echo "| Rank | Symbol | Composite | Exp_bps | PF | Sharpe | DD | N |" >> "$SUMMARY_FILE"
+            echo "|------|--------|-----------|---------|----|--------|----|---|" >> "$SUMMARY_FILE"
+            tail -n +2 "$OUTPUT_DIR/ranking.csv" | head -10 | awk -F',' '{gsub(/\r/,""); printf "| %s | %s | %s | %s | %s | %s | %s | %s |\n", $17, $1, $16, $3, $4, $6, $8, $12}' >> "$SUMMARY_FILE"
+            echo "" >> "$SUMMARY_FILE"
+          fi
+          if [ -f "$OUTPUT_DIR/global_summary.json" ]; then
+            INDICATOR=$(python -c "import json; print(json.load(open('$OUTPUT_DIR/global_summary.json')).get('indicator_name','N/A'))" 2>/dev/null || echo "N/A")
+            echo "**Indicator Name:** $INDICATOR" >> "$SUMMARY_FILE"
+          fi
