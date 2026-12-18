@@ -3,10 +3,12 @@
 # Ruta: daps_infinity.yml (raíz del repo)
 # ============================================================
 name: "DAPS INFINITY Ω"
-version: "2.0"
+version: "2.1"
 
 universe:
-  symbols: []                    # vacío -> auto Top 20 por volumen
+  # FIX: lista explícita para no depender de fetch_top20_symbols
+  # Cambiar a [] para activar auto Top 20 por volumen
+  symbols: [BTC, ETH, SOL, XRP, DOGE, ADA, AVAX, LINK, BNB, LTC]
   days: 90
   timeframe_base: 1m
   min_bars_required: 5000
@@ -49,11 +51,11 @@ score:
     tanh_scale: 0.7
 
 filters:
-  hour_allow: null               # ej: [0,1,2,...,23] o null
-  dow_allow: null                # ej: [0,1,2,3,4,5,6] o null
+  hour_allow: null
+  dow_allow: null
   vol_pct_min: 0.0
   vol_pct_max: 1.0
-  trend_mode: any                # any | up | down
+  trend_mode: any
 
 lab1_geometry:
   ema_periods: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
