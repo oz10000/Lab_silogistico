@@ -1,0 +1,124 @@
+# ============================================================
+# DAPS INFINITY Ω — Configuration
+# Ruta: daps_infinity.yml (raíz del repo)
+# ============================================================
+name: "DAPS INFINITY Ω"
+version: "2.0"
+
+universe:
+  symbols: []                    # vacío -> auto Top 20 por volumen
+  days: 90
+  timeframe_base: 1m
+  min_bars_required: 5000
+
+direction: both
+
+timeframes: [1m, 3m, 5m, 15m, 1h]
+
+costs:
+  commission_bps: 10.0
+  slippage_bps: 5.0
+  spread_bps: 5.0
+
+capital:
+  initial: 10000.0
+  leverage: 1.0
+  risk_per_trade: 0.01
+
+score:
+  weights:
+    momentum: 0.20
+    trend: 0.20
+    volume: 0.20
+    weakness: 0.20
+    structure: 0.20
+  windows:
+    roc: [5, 15, 30]
+    ema_fast: 9
+    ema_mid: 21
+    ema_slow: 50
+    rsi: 14
+    macd: [12, 26, 9]
+    atr: 14
+    volume_ma: 20
+    vwap_ma: 20
+    high_low: 50
+  transform:
+    zscore_window: 500
+    zscore_min_periods: 100
+    tanh_scale: 0.7
+
+filters:
+  hour_allow: null               # ej: [0,1,2,...,23] o null
+  dow_allow: null                # ej: [0,1,2,3,4,5,6] o null
+  vol_pct_min: 0.0
+  vol_pct_max: 1.0
+  trend_mode: any                # any | up | down
+
+lab1_geometry:
+  ema_periods: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+
+lab2_oscillators:
+  macd: [12, 26, 9]
+  rsi_periods: [14, 21]
+  roc_periods: [5, 10, 20]
+  momentum_periods: [5, 10, 20]
+  kdj: [9, 3, 3]
+  custom_ema_pairs: [[3, 14], [5, 21], [9, 50]]
+
+lab3_mtf:
+  timeframes: [1m, 3m, 5m, 15m, 1h]
+  max_lag_bars: 60
+
+lab4_score_grid:
+  ema_periods: [2, 3, 5, 7, 9, 14, 21]
+  sma_periods: [2, 3, 5, 7, 9, 14, 21]
+  rsi_periods: [7, 14, 21]
+  roc_periods: [3, 5, 10, 20]
+  momentum_periods: [3, 5, 10, 20]
+
+lab5_trigger_grid:
+  triggers: [ema_cross, slope, acceleration, level, persistence, compression, expansion]
+  slope_min: [0.5, 1.0, 2.0]
+  accel_min: [0.1, 0.3, 0.5]
+  persistence_min: [3, 5, 10]
+  level_threshold: [60, 70, 80]
+  compression_pct: [0.2, 0.3]
+  expansion_pct: [0.7, 0.8]
+  ema_pairs: [[3, 10], [5, 14], [7, 21]]
+  max_evals: 80
+
+lab6_tp_grid:
+  methods: [fixed_bps, atr, atr_dynamic, rr, score_reversal, score_opposite]
+  fixed_bps: [30, 50, 100, 200]
+  atr_mult: [1.5, 2.0, 2.5, 3.0]
+  rr: [1.5, 2.0, 2.5, 3.0]
+  score_reversal_delta: [5, 10, 15]
+  be_grid: [[null, 0.0], [1.5, 0.1], [2.0, 0.2]]
+  leverage_grid: [1.0]
+
+lab7_sl_grid:
+  methods: [atr, atr_dynamic, swing, score_reversal, trailing, time_stop]
+  atr_mult: [1.0, 1.5, 2.0, 2.5]
+  swing_lookback: [5, 10, 20]
+  trailing_atr: [1.0, 1.5]
+  time_stop_bars: [15, 30, 60]
+  trail_grid: [[null, null], [1.5, 1.5], [2.0, 1.0]]
+
+lab10_ranking:
+  weights:
+    PF: 0.20
+    Exp_bps: 0.20
+    Sharpe: 0.15
+    Sortino: 0.15
+    DSR: 0.15
+    IC: 0.10
+
+scanner:
+  baselines: [always_btc, all_assets, top_3, leader_only]
+  score_threshold: 70
+  top_n: 3
+
+output:
+  base_dir: experiments/daps_infinity
+  formats: [json, csv, md]
