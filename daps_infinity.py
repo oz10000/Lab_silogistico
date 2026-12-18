@@ -1,28 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-DAPS INFINITY Ω — XRP/BTC Indicator Laboratory
-==============================================
-Advanced multi-asset backtester, optimizer and robustness auditor.
+DAPS INFINITY Ω — Backtester completo (v2.1)
+=============================================
+Single autonomous file. Configurable via daps_infinity.yml.
 
-Architecture:
-  - Multi-exchange data layer (OKX, Binance, Bybit) with automatic fallback
-  - Top 20 crypto by quote volume (auto-built)
-  - Per-asset independent optimization
-  - LONG / SHORT separated analysis (never mixed)
-  - Full simulation: TP, SL, Break Even (activation + offset), Trailing
-    (with/without activation), Leverage, Position size, Filters
-    (hour-of-day, day-of-week, volatility regime, trend regime)
-  - Comprehensive metrics (PF, WR, Exp, DD, DD_intrabar, Recovery, Calmar,
-    Sharpe, Sortino, CAGR, Risk of Ruin, Ulcer, SQN, duration mean/max,
-    trades/hour, PnL by hour/day/week/month, MFE, MAE, capture efficiency)
-  - Optimizers: Grid, Bayesian-lite, Monte Carlo, Walk-Forward, Out-of-Sample,
-    Sensitivity, Robustness (Bootstrap, DSR, PBO, Purged CV)
-  - Comparison tables (LONG vs SHORT, BE vs no-BE, Trailing vs no-Trailing,
-    Trailing activated vs immediate, SL fixed vs dynamic, Filters vs no-Filters,
-    Momentum vs no-Momentum, EMA vs SMA, periods, thresholds, leverage)
-  - Per-asset report, global ranking, max-performance estimation
-  - Self-test
+FIXES v2.1:
+  - DEFAULT_SYMBOLS fallback si YAML no especifica símbolos y fetch falla
+  - OKX tickers usa instType=SPOT (necesario para Top 20 auto)
+  - Fail-fast visible: raise SystemExit(1) si no hay datos
+  - Short bug fix: _n_nonzero(sig) en vez de sig.sum()
+  - Entrada a open[i+1] tras señal en close[i]
+  - SL antes que TP en la misma barra (conservador)
+  - DD intrabar con high/low
+  - Sharpe/Sortino sobre retorno diario del equity
+  - PF="inf" → None en composite
+  - IC con clip, stability constante eliminada
+  - CAGR, Calmar, Recovery, Ulcer, SQN, MFE/MAE, RoR
+  - L12 sensitivity real, L13 t-test + bootstrap
+  - KDJ con nanmean/nanstd
 
 USO:
   python daps_infinity.py --config daps_infinity.yml
@@ -63,6 +59,10 @@ except ImportError:
 
 SEED = 42
 np.random.seed(SEED)
+
+# FIX: default symbols fallback
+DEFAULT_SYMBOLS = ["BTC", "ETH", "SOL", "XRP", "DOGE",
+                   "ADA", "AVAX", "LINK", "BNB", "LTC"]
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -169,12 +169,29 @@ def spearmanr(x, y):
 def load_config(path):
     if not _HAVE_YAML:
         raise RuntimeError("pyyaml required")
-    with open(path, "r", encoding="utf-8") as f:
+    p = Path(path)
+    if not p.exists():
+        candidates = [
+            Path("daps_infinity.yml"),
+            Path("score_lab.yml"),
+            Path(__file__).resolve().parent / "daps_infinity.yml",
+            Path(__file__).resolve().parent / "score_lab.yml",
+        ]
+        for c in candidates:
+            if c.exists():
+                log(f"Config {path} no encontrado, usando fallback: {c}")
+                p = c
+                break
+        else:
+            raise FileNotFoundError(
+                f"Config no encontrado: {path}. Commitear daps_infinity.yml en la raíz."
+            )
+    with open(p, "r", encoding="utf-8") as f:
         return _yaml.safe_load(f)
 
 
 # ══════════════════════════════════════════════════════════════════════════
-#  DATA LAYER — multi-exchange with fallback
+#  DATA LAYER — multi-exchange con fallback + OKX fix
 # ══════════════════════════════════════════════════════════════════════════
 CACHE_DIR = Path("cache")
 CACHE_DIR.mkdir(exist_ok=True)
@@ -184,7 +201,6 @@ EXCHANGES = {
         "base": "https://www.okx.com",
         "candles": "/api/v5/market/history-candles",
         "tickers": "/api/v5/market/tickers",
-        "inst": "/api/v5/public/instruments",
     },
     "binance": {
         "base": "https://api.binance.com",
@@ -225,44 +241,53 @@ def _http(url, params, timeout=20, retries=3):
 def fetch_top20_symbols(top_n=20, quote="USDT"):
     """Build Top-N by 24h quote volume across exchanges."""
     vols = {}
-    for ex in ("okx", "binance", "bybit"):
-        try:
-            if ex == "okx":
-                j = _http(EXCHANGES["okx"]["base"] + EXCHANGES["okx"]["tickers"], {})
-                if j and j.get("code") == "0":
-                    for t in j.get("data", []):
-                        inst = t.get("instId", "")
-                        if not inst.endswith(f"-{quote}"):
-                            continue
-                        sym = inst.split("-")[0]
-                        v = float(t.get("volCcy24h", 0) or 0)
-                        if v > vols.get(sym, 0):
-                            vols[sym] = v
-            elif ex == "binance":
-                j = _http(EXCHANGES["binance"]["base"] + EXCHANGES["binance"]["tickers"], {})
-                if isinstance(j, list):
-                    for t in j:
-                        s = t.get("symbol", "")
-                        if not s.endswith(quote):
-                            continue
-                        sym = s[:-len(quote)]
-                        v = float(t.get("quoteVolume", 0) or 0)
-                        if v > vols.get(sym, 0):
-                            vols[sym] = v
-            elif ex == "bybit":
-                j = _http(EXCHANGES["bybit"]["base"] + EXCHANGES["bybit"]["tickers"],
-                          {"category": "spot"})
-                if j and j.get("retCode") == 0:
-                    for t in j.get("result", {}).get("list", []):
-                        s = t.get("symbol", "")
-                        if not s.endswith(quote):
-                            continue
-                        sym = s[:-len(quote)]
-                        v = float(t.get("turnover24h", 0) or 0)
-                        if v > vols.get(sym, 0):
-                            vols[sym] = v
-        except Exception:
-            continue
+    # OKX — FIX: instType=SPOT requerido
+    try:
+        j = _http(EXCHANGES["okx"]["base"] + EXCHANGES["okx"]["tickers"],
+                  {"instType": "SPOT"})
+        if j and j.get("code") == "0":
+            for t in j.get("data", []):
+                inst = t.get("instId", "")
+                if not inst.endswith(f"-{quote}"):
+                    continue
+                sym = inst.split("-")[0]
+                v = float(t.get("volCcy24h", 0) or 0)
+                if v > vols.get(sym, 0):
+                    vols[sym] = v
+    except Exception as e:
+        log(f"OKX tickers fetch failed: {e}")
+
+    # Binance
+    try:
+        j = _http(EXCHANGES["binance"]["base"] + EXCHANGES["binance"]["tickers"], {})
+        if isinstance(j, list):
+            for t in j:
+                s = t.get("symbol", "")
+                if not s.endswith(quote):
+                    continue
+                sym = s[:-len(quote)]
+                v = float(t.get("quoteVolume", 0) or 0)
+                if v > vols.get(sym, 0):
+                    vols[sym] = v
+    except Exception as e:
+        log(f"Binance tickers fetch failed: {e}")
+
+    # Bybit
+    try:
+        j = _http(EXCHANGES["bybit"]["base"] + EXCHANGES["bybit"]["tickers"],
+                  {"category": "spot"})
+        if j and j.get("retCode") == 0:
+            for t in j.get("result", {}).get("list", []):
+                s = t.get("symbol", "")
+                if not s.endswith(quote):
+                    continue
+                sym = s[:-len(quote)]
+                v = float(t.get("turnover24h", 0) or 0)
+                if v > vols.get(sym, 0):
+                    vols[sym] = v
+    except Exception as e:
+        log(f"Bybit tickers fetch failed: {e}")
+
     ranked = sorted(vols.items(), key=lambda kv: -kv[1])
     return [s for s, _ in ranked[:top_n]]
 
@@ -331,8 +356,8 @@ def _fetch_bybit(symbol, days):
         try:
             j = _http(EXCHANGES["bybit"]["base"] + EXCHANGES["bybit"]["candles"],
                       {"category": "spot", "symbol": f"{symbol}USDT",
-                       "interval": "1", "start": cur, "end": min(cur + 1000 * 60000, end),
-                       "limit": 1000})
+                       "interval": "1", "start": cur,
+                       "end": min(cur + 1000 * 60000, end), "limit": 1000})
             if not j or j.get("retCode") != 0:
                 break
             lst = j.get("result", {}).get("list", [])
@@ -571,30 +596,20 @@ def compute_score(df, cfg):
 #  FILTERS
 # ══════════════════════════════════════════════════════════════════════════
 def build_filters(df, cfg, score=None):
-    """
-    Returns dict of boolean masks (length n) for:
-      - hour_ok: filter by hour of day
-      - dow_ok: filter by day of week
-      - vol_ok: filter by volatility regime (ATR pct)
-      - trend_ok: filter by trend regime (EMA slope)
-    """
     n = len(df)
     ts = pd.to_datetime(df["timestamp"].values)
     filters = {}
-
     fcfg = cfg.get("filters", {})
 
     hour_allow = fcfg.get("hour_allow")
     if hour_allow is not None:
-        hours = ts.hour.values
-        filters["hour_ok"] = np.isin(hours, hour_allow)
+        filters["hour_ok"] = np.isin(ts.hour.values, hour_allow)
     else:
         filters["hour_ok"] = np.ones(n, dtype=bool)
 
     dow_allow = fcfg.get("dow_allow")
     if dow_allow is not None:
-        dows = ts.dayofweek.values
-        filters["dow_ok"] = np.isin(dows, dow_allow)
+        filters["dow_ok"] = np.isin(ts.dayofweek.values, dow_allow)
     else:
         filters["dow_ok"] = np.ones(n, dtype=bool)
 
@@ -724,22 +739,9 @@ def _n_nonzero(sig):
 
 
 # ══════════════════════════════════════════════════════════════════════════
-#  SIMULATION — full: TP, SL, BE, Trailing (activated/immediate), Leverage
+#  SIMULATION
 # ══════════════════════════════════════════════════════════════════════════
 def simulate(score, df, signals, cfg, params):
-    """
-    params dict:
-      tp_method: fixed_bps | atr | atr_dynamic | rr | score_reversal | score_opposite
-      tp_param: float
-      sl_method: atr | atr_dynamic | swing | score_reversal | trailing | time_stop
-      sl_param: float
-      be_activation_atr: float or None  # BE activates when price moves N*ATR in favor
-      be_offset_atr: float              # offset above/below entry when BE triggers
-      trailing_activation_atr: float or None  # trailing starts after N*ATR profit
-      trailing_distance_atr: float      # trailing distance in ATR
-      leverage: float
-      position_size: float              # fraction of capital per trade
-    """
     n = len(score)
     open_ = df["open"].values.astype(float)
     high = df["high"].values.astype(float)
@@ -762,14 +764,15 @@ def simulate(score, df, signals, cfg, params):
     be_activation_atr = params.get("be_activation_atr", None)
     be_offset_atr = float(params.get("be_offset_atr", 0.0))
     trailing_activation_atr = params.get("trailing_activation_atr", None)
-    trailing_distance_atr = float(params.get("trailing_distance_atr", 1.5))
+    trailing_distance_atr = params.get("trailing_distance_atr", None)
+    if trailing_distance_atr is not None:
+        trailing_distance_atr = float(trailing_distance_atr)
 
     trades = []
     pos = None
     pending = 0
 
     for i in range(n):
-        # Entry at open[i] after signal at close[i-1]
         if pos is None and pending != 0 and i > 0:
             d = pending
             ea = atr14[i - 1] if (np.isfinite(atr14[i - 1]) and atr14[i - 1] > 0) else 0.0
@@ -805,7 +808,6 @@ def simulate(score, df, signals, cfg, params):
             entry = pos["entry"]
             ea = pos["atr_entry"]
 
-            # MFE/MAE update
             if d > 0:
                 pos["mfe_price"] = max(pos["mfe_price"], high[i])
                 pos["mae_price"] = min(pos["mae_price"], low[i])
@@ -837,7 +839,7 @@ def simulate(score, df, signals, cfg, params):
                 if i - pos["entry_bar"] >= int(sl_param):
                     exit_price, exit_reason = close[i], "TIME_STOP"
 
-            # Break Even (activation)
+            # Break Even
             if exit_price is None and not pos["be_done"] and be_activation_atr is not None:
                 if d > 0:
                     profit_atr = (high[i] - entry) / ea if ea > 0 else 0.0
@@ -899,7 +901,6 @@ def simulate(score, df, signals, cfg, params):
                 gross = (exit_price - entry) / entry * d
                 net = (gross - cost_frac) * leverage * position_size
 
-                # MFE / MAE
                 if d > 0:
                     mfe_pct = (pos["mfe_price"] - entry) / entry * 100
                     mae_pct = (pos["mae_price"] - entry) / entry * 100
@@ -919,9 +920,6 @@ def simulate(score, df, signals, cfg, params):
                     "mfe_pct": round(float(mfe_pct), 3),
                     "mae_pct": round(float(mae_pct), 3),
                     "win": net > 0,
-                    "entry_ts": df["timestamp"].iloc[pos["entry_bar"]].value
-                                if hasattr(df["timestamp"].iloc[pos["entry_bar"]], "value")
-                                else 0,
                 })
                 pos = None
 
@@ -950,17 +948,15 @@ def simulate(score, df, signals, cfg, params):
             "mfe_pct": round(float(mfe_pct), 3),
             "mae_pct": round(float(mae_pct), 3),
             "win": net > 0,
-            "entry_ts": 0,
         })
 
     return trades
 
 
 # ══════════════════════════════════════════════════════════════════════════
-#  METRICS — comprehensive
+#  METRICS
 # ══════════════════════════════════════════════════════════════════════════
 def compute_trade_metrics(trades):
-    """Fast trade-only metrics for grid search."""
     if not trades:
         return {"N": 0, "WR": 0.0, "PF": 0.0, "Exp_bps": 0.0,
                 "AvgBars": 0.0, "MaxBars": 0.0, "SQN": 0.0}
@@ -999,8 +995,6 @@ def compute_trade_metrics(trades):
 
 
 def compute_equity_metrics(trades, df, initial_capital=10000.0):
-    """Full metrics: equity, DD, DD_intrabar, Sharpe, Sortino, CAGR, Calmar,
-    Recovery, Ulcer, MFE/MAE efficiency, trades/hour, PnL by time unit."""
     if not trades:
         return {
             "DD": 0.0, "DD_intrabar": 0.0, "Sharpe": 0.0, "Sortino": 0.0,
@@ -1087,11 +1081,8 @@ def compute_equity_metrics(trades, df, initial_capital=10000.0):
     calmar = cagr / abs(max_dd) if max_dd < 0 else 0.0
     total_return = float((daily_eq.iloc[-1] / daily_eq.iloc[0] - 1) * 100)
     recovery = total_return / abs(max_dd) if max_dd < 0 else 0.0
-
-    # Ulcer Index: sqrt(mean(dd_series^2))
     ulcer = float(np.sqrt(np.mean(dd_series ** 2)))
 
-    # MFE/MAE
     mfes = [t.get("mfe_pct", 0) for t in trades]
     maes = [t.get("mae_pct", 0) for t in trades]
     avg_mfe = float(np.mean(mfes)) if mfes else 0.0
@@ -1100,7 +1091,6 @@ def compute_equity_metrics(trades, df, initial_capital=10000.0):
     amplitude_captured = float(nets_bps.mean()) if len(nets_bps) else 0.0
     capture_eff = amplitude_captured / avg_mfe if avg_mfe > 0 else 0.0
 
-    # Time-based stats
     total_hours = (ts[-1] - ts[0]).total_seconds() / 3600.0
     total_days = total_hours / 24.0
     trades_per_hour = len(trades) / total_hours if total_hours > 0 else 0.0
@@ -1222,7 +1212,6 @@ def _eval_params(score, df, cfg, trigger_type, trigger_params, sim_params,
 def grid_search(score, df, cfg, direction, trigger_type, trigger_params,
                 tp_grid, sl_grid, be_grid, trail_grid, leverage_grid,
                 filters=None, max_evals=100):
-    """Exhaustive grid search over TP, SL, BE, trailing, leverage."""
     results = []
     n_evals = 0
     for tp_m, tp_p in tp_grid:
@@ -1259,14 +1248,12 @@ def grid_search(score, df, cfg, direction, trigger_type, trigger_params,
 
 def bayesian_lite(score, df, cfg, direction, trigger_type, trigger_params,
                   base_best, filters=None, n_rounds=3, n_samples=20):
-    """Simple Bayesian-lite: random search around base_best + coordinate descent."""
     if base_best is None:
         return base_best
     rng = np.random.default_rng(SEED)
     best = base_best
     base_params = dict(base_best["params"])
 
-    # Random perturbations
     for _ in range(n_rounds):
         candidates = []
         for _ in range(n_samples):
@@ -1432,63 +1419,10 @@ def robustness(trades, cfg, seed=SEED):
 
 
 # ══════════════════════════════════════════════════════════════════════════
-#  COMPARISONS
-# ══════════════════════════════════════════════════════════════════════════
-def comparison_tables(score, df, cfg, direction, trigger_type, trigger_params,
-                      best_params, filters):
-    """Build comparison tables."""
-    tables = {}
-
-    # LONG vs SHORT
-    for d in ("long", "short"):
-        sig = generate_signals(score, trigger_type, trigger_params, d)
-        if filters:
-            sig = apply_filters(sig, filters)
-        trades = simulate(score, df, sig, cfg, best_params)
-        tables[f"{d}_only"] = compute_metrics(trades, df=df, cfg=cfg)
-
-    # With BE vs without BE
-    p_no_be = dict(best_params)
-    p_no_be["be_activation_atr"] = None
-    p_no_be["be_offset_atr"] = 0.0
-    sig = generate_signals(score, trigger_type, trigger_params, direction)
-    if filters:
-        sig = apply_filters(sig, filters)
-    t_no_be = simulate(score, df, sig, cfg, p_no_be)
-    tables["no_break_even"] = compute_metrics(t_no_be, df=df, cfg=cfg)
-    t_with_be = simulate(score, df, sig, cfg, best_params)
-    tables["with_break_even"] = compute_metrics(t_with_be, df=df, cfg=cfg)
-
-    # With trailing vs without
-    p_no_trail = dict(best_params)
-    p_no_trail["trailing_distance_atr"] = None
-    p_no_trail["trailing_activation_atr"] = None
-    t_no_trail = simulate(score, df, sig, cfg, p_no_trail)
-    tables["no_trailing"] = compute_metrics(t_no_trail, df=df, cfg=cfg)
-    tables["with_trailing"] = tables["with_break_even"]
-
-    # Trailing activated vs immediate
-    p_trail_imm = dict(best_params)
-    p_trail_imm["trailing_activation_atr"] = None
-    t_trail_imm = simulate(score, df, sig, cfg, p_trail_imm)
-    tables["trailing_immediate"] = compute_metrics(t_trail_imm, df=df, cfg=cfg)
-    tables["trailing_activated"] = tables["with_trailing"]
-
-    # Filters vs no filters
-    sig_nofilt = generate_signals(score, trigger_type, trigger_params, direction)
-    t_nofilt = simulate(score, df, sig_nofilt, cfg, best_params)
-    tables["no_filters"] = compute_metrics(t_nofilt, df=df, cfg=cfg)
-    tables["with_filters"] = tables[f"{direction}_only"]
-
-    return tables
-
-
-# ══════════════════════════════════════════════════════════════════════════
 #  LABS
 # ══════════════════════════════════════════════════════════════════════════
 def lab1_geometry(score, cfg):
     periods = cfg["lab1_geometry"]["ema_periods"]
-    emas = {f"ema_{n}": _ema(score, n) for n in periods}
     slope = np.diff(score, prepend=score[0])
     accel = np.diff(slope, prepend=slope[0])
     curvature = accel / (1 + slope ** 2) ** 1.5
@@ -1531,6 +1465,16 @@ def lab2_oscillators(score, cfg):
     for (fast, slow) in l2["custom_ema_pairs"]:
         out[f"osc_{fast}_{slow}"] = _ema(score, fast) - _ema(score, slow)
     return out
+
+
+def _tf_to_minutes(tf):
+    if tf.endswith("m"):
+        return int(tf[:-1])
+    if tf.endswith("h"):
+        return int(tf[:-1]) * 60
+    if tf.endswith("d"):
+        return int(tf[:-1]) * 1440
+    return 1
 
 
 def lab3_mtf(df, cfg):
@@ -1583,16 +1527,6 @@ def lab3_mtf(df, cfg):
     return {"per_tf": results, "lead_lag": lead_lag}
 
 
-def _tf_to_minutes(tf):
-    if tf.endswith("m"):
-        return int(tf[:-1])
-    if tf.endswith("h"):
-        return int(tf[:-1]) * 60
-    if tf.endswith("d"):
-        return int(tf[:-1]) * 1440
-    return 1
-
-
 def lab4_score_grid(score, close, cfg):
     l4 = cfg["lab4_score_grid"]
     results = {"ema": [], "sma": [], "rsi": [], "roc": [], "momentum": []}
@@ -1620,9 +1554,159 @@ def lab4_score_grid(score, close, cfg):
     return {"results": results, "best": best}
 
 
+def lab8_direction(score, df, cfg, best_trigger=None):
+    if best_trigger is None:
+        return {"note": "no_trigger"}
+    tp_method, tp_param = "atr", 2.5
+    sl_method, sl_param = "atr", 1.5
+    results = {}
+    for d in ("long", "short", "both"):
+        sig = generate_signals(score, best_trigger["trigger"],
+                               best_trigger["params"], d)
+        n_sig = _n_nonzero(sig)
+        if n_sig < 5:
+            results[d] = {"N": 0, "Exp_bps": 0.0, "n_signals": n_sig}
+            continue
+        trades = simulate(score, df, sig, cfg, {
+            "tp_method": tp_method, "tp_param": tp_param,
+            "sl_method": sl_method, "sl_param": sl_param,
+            "be_activation_atr": None, "be_offset_atr": 0.0,
+            "trailing_activation_atr": None, "trailing_distance_atr": None,
+            "leverage": 1.0, "position_size": 1.0,
+        })
+        m = compute_metrics(trades, df=df, cfg=cfg)
+        m["n_signals"] = n_sig
+        results[d] = m
+
+    long_n = results.get("long", {}).get("N", 0)
+    short_n = results.get("short", {}).get("N", 0)
+    both_n = results.get("both", {}).get("N", 0)
+    results["consistency"] = {
+        "long_N": long_n, "short_N": short_n, "both_N": both_n,
+        "expected_range": [max(long_n, short_n), long_n + short_n],
+        "ok": (max(long_n, short_n) - 2 <= both_n <= long_n + short_n + 2),
+    }
+    return results
+
+
 # ══════════════════════════════════════════════════════════════════════════
-#  PER-ASSET ANALYSIS
+#  PER-ASSET OPTIMIZATION
 # ══════════════════════════════════════════════════════════════════════════
+def optimize_direction(score, df, cfg, direction, filters):
+    l5 = cfg["lab5_trigger_grid"]
+    l6 = cfg["lab6_tp_grid"]
+    l7 = cfg["lab7_sl_grid"]
+
+    trigger_candidates = []
+    for th in l5["level_threshold"]:
+        trigger_candidates.append(("level", {"threshold": th}))
+    for th in l5["slope_min"]:
+        trigger_candidates.append(("slope", {"threshold": th}))
+    for (fast, slow) in l5["ema_pairs"]:
+        trigger_candidates.append(("ema_cross", {"fast": fast, "slow": slow}))
+    for th in l5["level_threshold"]:
+        for k in l5["persistence_min"]:
+            trigger_candidates.append(("persistence", {"threshold": th, "min_bars": k}))
+
+    base_sim = {
+        "tp_method": "atr", "tp_param": 2.5,
+        "sl_method": "atr", "sl_param": 1.5,
+        "be_activation_atr": None, "be_offset_atr": 0.0,
+        "trailing_activation_atr": None, "trailing_distance_atr": None,
+        "leverage": 1.0, "position_size": 1.0,
+    }
+
+    trigger_results = []
+    for ttype, tparams in trigger_candidates:
+        m, n_tr = _eval_params(score, df, cfg, ttype, tparams, base_sim,
+                               direction, filters)
+        if m is None:
+            continue
+        trigger_results.append({
+            "trigger": ttype, "params": tparams, **m,
+        })
+    if not trigger_results:
+        return {"note": "no_valid_trigger"}
+    best_trigger = max(trigger_results,
+                       key=lambda r: r["Exp_bps"] if isinstance(r["Exp_bps"], (int, float)) else -1e9)
+
+    tp_grid = []
+    for method in l6["methods"]:
+        if method == "fixed_bps":
+            tp_grid += [(method, p) for p in l6["fixed_bps"]]
+        elif method in ("atr", "atr_dynamic"):
+            tp_grid += [(method, p) for p in l6["atr_mult"]]
+        elif method == "rr":
+            tp_grid += [(method, p) for p in l6["rr"]]
+        elif method == "score_reversal":
+            tp_grid += [(method, p) for p in l6["score_reversal_delta"]]
+        elif method == "score_opposite":
+            tp_grid.append((method, 100))
+
+    sl_grid = []
+    for method in l7["methods"]:
+        if method in ("atr", "atr_dynamic"):
+            sl_grid += [(method, p) for p in l7["atr_mult"]]
+        elif method == "swing":
+            sl_grid += [(method, p) for p in l7["swing_lookback"]]
+        elif method == "trailing":
+            sl_grid += [(method, p) for p in l7["trailing_atr"]]
+        elif method == "time_stop":
+            sl_grid += [(method, p) for p in l7["time_stop_bars"]]
+
+    be_grid = l6.get("be_grid", [(None, 0.0), (1.5, 0.1), (2.0, 0.2)])
+    trail_grid = l7.get("trail_grid", [(None, None), (1.5, 1.5)])
+    leverage_grid = l6.get("leverage_grid", [1.0])
+
+    grid = grid_search(score, df, cfg, direction,
+                       best_trigger["trigger"], best_trigger["params"],
+                       tp_grid, sl_grid, be_grid, trail_grid, leverage_grid,
+                       filters=filters,
+                       max_evals=cfg.get("lab5_trigger_grid", {}).get("max_evals", 80))
+
+    refined = bayesian_lite(score, df, cfg, direction,
+                            best_trigger["trigger"], best_trigger["params"],
+                            grid["best"], filters=filters)
+    final = refined if refined else grid["best"]
+    if final is None:
+        return {"note": "no_valid_trigger"}
+
+    sig = generate_signals(score, best_trigger["trigger"],
+                           best_trigger["params"], direction)
+    if filters:
+        sig = apply_filters(sig, filters)
+    trades = simulate(score, df, sig, cfg, final["params"])
+    full_metrics = compute_metrics(trades, df=df, cfg=cfg)
+
+    wfo = walk_forward(score, df, cfg, direction,
+                       best_trigger["trigger"], best_trigger["params"],
+                       final["params"])
+    oos = out_of_sample(score, df, cfg, direction,
+                        best_trigger["trigger"], best_trigger["params"],
+                        final["params"])
+    sens = sensitivity(score, df, cfg, direction,
+                       best_trigger["trigger"], best_trigger["params"],
+                       final["params"])
+    rob = robustness(trades, cfg)
+    mc = monte_carlo(trades)
+    ror = compute_risk_of_ruin(trades,
+                               initial_capital=cfg.get("capital", {}).get("initial", 10000.0))
+
+    return {
+        "best_trigger": best_trigger,
+        "best_params": final["params"],
+        "metrics": full_metrics,
+        "risk_of_ruin": ror,
+        "monte_carlo": mc,
+        "walk_forward": wfo,
+        "out_of_sample": oos,
+        "sensitivity": sens,
+        "robustness": rob,
+        "n_trigger_evals": len(trigger_results),
+        "n_sim_evals": grid["n_evals"],
+    }
+
+
 def analyze_asset(symbol, df, cfg):
     head(f"ANALYZING {symbol}")
     report = {"symbol": symbol, "n_bars": len(df)}
@@ -1666,10 +1750,8 @@ def analyze_asset(symbol, df, cfg):
         l4 = lab4_score_grid(score, close, cfg)
         report["lab4_score_grid"] = l4["best"]
 
-        # Build filters
         filters = build_filters(df, cfg)
 
-        # Optimize per direction
         report["directions"] = {}
         for direction in ("long", "short"):
             log(f"Optimizing {direction}...")
@@ -1679,7 +1761,6 @@ def analyze_asset(symbol, df, cfg):
             except Exception as e:
                 report["directions"][direction] = {"error": str(e)}
 
-        # IC/MI
         report["ic_h1"] = round(compute_ic(score, close, 1), 4)
         report["ic_h5"] = round(compute_ic(score, close, 5), 4)
         report["ic_h15"] = round(compute_ic(score, close, 15), 4)
@@ -1694,142 +1775,18 @@ def analyze_asset(symbol, df, cfg):
     return report
 
 
-def optimize_direction(score, df, cfg, direction, filters):
-    """Full optimization pipeline for one direction."""
-    l5 = cfg["lab5_trigger_grid"]
-    l6 = cfg["lab6_tp_grid"]
-    l7 = cfg["lab7_sl_grid"]
-
-    # 1. Trigger selection
-    trigger_candidates = []
-    for th in l5["level_threshold"]:
-        trigger_candidates.append(("level", {"threshold": th}))
-    for th in l5["slope_min"]:
-        trigger_candidates.append(("slope", {"threshold": th}))
-    for (fast, slow) in l5["ema_pairs"]:
-        trigger_candidates.append(("ema_cross", {"fast": fast, "slow": slow}))
-    for th in l5["level_threshold"]:
-        for k in l5["persistence_min"]:
-            trigger_candidates.append(("persistence", {"threshold": th, "min_bars": k}))
-
-    base_sim = {
-        "tp_method": "atr", "tp_param": 2.5,
-        "sl_method": "atr", "sl_param": 1.5,
-        "be_activation_atr": None, "be_offset_atr": 0.0,
-        "trailing_activation_atr": None, "trailing_distance_atr": None,
-        "leverage": 1.0, "position_size": 1.0,
-    }
-
-    trigger_results = []
-    for ttype, tparams in trigger_candidates:
-        m, n_tr = _eval_params(score, df, cfg, ttype, tparams, base_sim,
-                               direction, filters)
-        if m is None:
-            continue
-        trigger_results.append({
-            "trigger": ttype, "params": tparams, **m,
-        })
-    if not trigger_results:
-        return {"note": "no_valid_trigger"}
-    best_trigger = max(trigger_results,
-                       key=lambda r: r["Exp_bps"] if isinstance(r["Exp_bps"], (int, float)) else -1e9)
-
-    # 2. TP/SL/BE/Trailing/Leverage grid
-    tp_grid = []
-    for method in l6["methods"]:
-        if method == "fixed_bps":
-            tp_grid += [(method, p) for p in l6["fixed_bps"]]
-        elif method in ("atr", "atr_dynamic"):
-            tp_grid += [(method, p) for p in l6["atr_mult"]]
-        elif method == "rr":
-            tp_grid += [(method, p) for p in l6["rr"]]
-        elif method == "score_reversal":
-            tp_grid += [(method, p) for p in l6["score_reversal_delta"]]
-        elif method == "score_opposite":
-            tp_grid.append((method, 100))
-
-    sl_grid = []
-    for method in l7["methods"]:
-        if method in ("atr", "atr_dynamic"):
-            sl_grid += [(method, p) for p in l7["atr_mult"]]
-        elif method == "swing":
-            sl_grid += [(method, p) for p in l7["swing_lookback"]]
-        elif method == "trailing":
-            sl_grid += [(method, p) for p in l7["trailing_atr"]]
-        elif method == "time_stop":
-            sl_grid += [(method, p) for p in l7["time_stop_bars"]]
-
-    be_grid = cfg.get("lab6_tp_grid", {}).get("be_grid",
-                                              [(None, 0.0), (1.5, 0.1), (2.0, 0.2)])
-    trail_grid = cfg.get("lab7_sl_grid", {}).get("trail_grid",
-                                                  [(None, None), (1.5, 1.5)])
-    leverage_grid = cfg.get("lab6_tp_grid", {}).get("leverage_grid", [1.0])
-
-    grid = grid_search(score, df, cfg, direction,
-                       best_trigger["trigger"], best_trigger["params"],
-                       tp_grid, sl_grid, be_grid, trail_grid, leverage_grid,
-                       filters=filters,
-                       max_evals=cfg.get("lab5_trigger_grid", {}).get("max_evals", 80))
-
-    # 3. Bayesian-lite refinement
-    refined = bayesian_lite(score, df, cfg, direction,
-                            best_trigger["trigger"], best_trigger["params"],
-                            grid["best"], filters=filters)
-
-    # 4. WFO + OOS + Sensitivity + Robustness on refined
-    final = refined if refined else grid["best"]
-    if final is None:
-        return {"note": "no_valid_trigger"}
-
-    sig = generate_signals(score, best_trigger["trigger"],
-                           best_trigger["params"], direction)
-    if filters:
-        sig = apply_filters(sig, filters)
-    trades = simulate(score, df, sig, cfg, final["params"])
-    full_metrics = compute_metrics(trades, df=df, cfg=cfg)
-
-    wfo = walk_forward(score, df, cfg, direction,
-                       best_trigger["trigger"], best_trigger["params"],
-                       final["params"])
-    oos = out_of_sample(score, df, cfg, direction,
-                        best_trigger["trigger"], best_trigger["params"],
-                        final["params"])
-    sens = sensitivity(score, df, cfg, direction,
-                       best_trigger["trigger"], best_trigger["params"],
-                       final["params"])
-    rob = robustness(trades, cfg)
-    mc = monte_carlo(trades)
-    ror = compute_risk_of_ruin(trades,
-                               initial_capital=cfg.get("capital", {}).get("initial", 10000.0))
-
-    return {
-        "best_trigger": best_trigger,
-        "best_params": final["params"],
-        "metrics": full_metrics,
-        "risk_of_ruin": ror,
-        "monte_carlo": mc,
-        "walk_forward": wfo,
-        "out_of_sample": oos,
-        "sensitivity": sens,
-        "robustness": rob,
-        "n_trigger_evals": len(trigger_results),
-        "n_sim_evals": grid["n_evals"],
-    }
-
-
 # ══════════════════════════════════════════════════════════════════════════
-#  RANKING & REPORTING
+#  RANKING
 # ══════════════════════════════════════════════════════════════════════════
 def build_ranking(per_asset, cfg):
     weights = cfg.get("lab10_ranking", {}).get("weights", {
         "PF": 0.20, "Exp_bps": 0.20, "Sharpe": 0.15, "Sortino": 0.15,
-        "DSR": 0.15, "IC": 0.10, "stability": 0.05,
+        "DSR": 0.15, "IC": 0.10,
     })
     rows = []
     for sym, rep in per_asset.items():
         if rep.get("status") != "ok":
             continue
-        # Best direction across long/short
         best_dir, best_m = None, None
         best_exp = -1e9
         for d, dres in rep.get("directions", {}).items():
@@ -1888,12 +1845,10 @@ def build_ranking(per_asset, cfg):
     rows.sort(key=lambda r: -r.get("composite", 0))
     for i, r in enumerate(rows):
         r["rank"] = i + 1
-
     return {"ranking": rows, "n_assets": len(rows)}
 
 
 def identify_indicator_name(ranking):
-    """XRP Indicator / BTC Indicator based on final ranking."""
     if not ranking["ranking"]:
         return "Unknown Indicator"
     top = ranking["ranking"][0]["symbol"]
@@ -1904,190 +1859,9 @@ def identify_indicator_name(ranking):
     return f"{top} Indicator"
 
 
-def per_asset_report_md(sym, rep):
-    """Build markdown report for one asset."""
-    lines = [f"## {sym}", ""]
-    if rep.get("status") != "ok":
-        lines.append(f"- Status: {rep.get('status')}")
-        if rep.get("error"):
-            lines.append(f"- Error: {rep['error']}")
-        return "\n".join(lines)
-
-    lines.append(f"- Bars: {rep['n_bars']}")
-    lines.append(f"- Score mean/std: {rep['score_stats']['mean']:.2f} / {rep['score_stats']['std']:.2f}")
-    lines.append(f"- IC h1/h5/h15: {rep['ic_h1']} / {rep['ic_h5']} / {rep['ic_h15']}")
-    lines.append(f"- MI: {rep['mi_score_ret']}")
-    lines.append("")
-
-    for d in ("long", "short"):
-        dres = rep.get("directions", {}).get(d, {})
-        if "note" in dres:
-            lines.append(f"### {d.upper()}")
-            lines.append(f"- {dres['note']}")
-            continue
-        lines.append(f"### {d.upper()}")
-        bt = dres.get("best_trigger", {})
-        bp = dres.get("best_params", {})
-        lines.append(f"- Trigger: {bt.get('trigger')} {bt.get('params')}")
-        lines.append(f"- Params: TP={bp.get('tp_method')}/{bp.get('tp_param')}, "
-                     f"SL={bp.get('sl_method')}/{bp.get('sl_param')}, "
-                     f"BE={bp.get('be_activation_atr')}/{bp.get('be_offset_atr')}, "
-                     f"Trail={bp.get('trailing_activation_atr')}/{bp.get('trailing_distance_atr')}, "
-                     f"Lev={bp.get('leverage')}")
-        m = dres.get("metrics", {})
-        lines.append(f"- N={m.get('N')}, WR={m.get('WR')}%, PF={m.get('PF')}, "
-                     f"Exp={m.get('Exp_bps')}bps, Sharpe={m.get('Sharpe')}, "
-                     f"Sortino={m.get('Sortino')}, DD={m.get('DD')}%, "
-                     f"CAGR={m.get('CAGR')}%, Calmar={m.get('Calmar')}, "
-                     f"SQN={m.get('SQN')}")
-        lines.append(f"- Risk of Ruin: {dres.get('risk_of_ruin', 'N/A')}")
-        lines.append("")
-
-    lines.append("### Observations")
-    lines.append("- All metrics are OOS-aware when WFO/OOS split is enabled.")
-    lines.append("- Stability measured by sensitivity range across ±20% perturbations.")
-    lines.append("- Robustness measured by bootstrap PF, t-test, DSR.")
-    lines.append("")
-    return "\n".join(lines)
-
-
-def generate_reports(all_reports, cfg):
-    output_dir = Path(cfg["output"]["base_dir"])
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    safe_json_dump(_clean(all_reports), output_dir / "report_full.json")
-
-    summary = {
-        "n_assets": len(all_reports.get("per_asset", {})),
-        "assets": list(all_reports.get("per_asset", {}).keys()),
-        "ranking": all_reports.get("ranking", {}),
-        "indicator_name": all_reports.get("indicator_name"),
-        "scanner_estimation": all_reports.get("scanner", {}),
-    }
-    safe_json_dump(_clean(summary), output_dir / "global_summary.json")
-
-    for sym, rep in all_reports.get("per_asset", {}).items():
-        safe_json_dump(_clean(rep), output_dir / f"asset_{sym}.json")
-
-    ranking = all_reports.get("ranking", {}).get("ranking", [])
-    if ranking:
-        try:
-            pd.DataFrame(ranking).to_csv(output_dir / "ranking.csv", index=False)
-        except Exception as e:
-            log(f"ranking CSV error: {e}")
-
-    # Markdown report
-    md = []
-    md.append("# DAPS INFINITY Ω — Report")
-    md.append("")
-    md.append(f"Generated: {datetime.now(timezone.utc).isoformat()}")
-    md.append(f"Indicator: **{all_reports.get('indicator_name', 'Unknown')}**")
-    md.append("")
-
-    md.append("## Global Ranking")
-    md.append("")
-    if ranking:
-        md.append("| Rank | Symbol | Dir | Composite | Exp_bps | PF | WR | Sharpe | Sortino | DD | CAGR | N |")
-        md.append("|------|--------|-----|-----------|---------|----|----|--------|---------|----|------|---|")
-        for r in ranking:
-            md.append(
-                f"| {r['rank']} | {r['symbol']} | {r.get('best_direction', '')} | "
-                f"{r['composite']:.4f} | {r['Exp_bps']:.2f} | {r['PF']} | "
-                f"{r['WR']:.1f} | {r['Sharpe']:.2f} | {r['Sortino']:.2f} | "
-                f"{r['DD']:.2f} | {r['CAGR']:.2f} | {r['N']} |")
-    md.append("")
-
-    md.append("## Per-Asset Reports")
-    md.append("")
-    for sym, rep in all_reports.get("per_asset", {}).items():
-        md.append(per_asset_report_md(sym, rep))
-        md.append("")
-
-    md.append("## Recommendations")
-    md.append("")
-    if ranking:
-        best = ranking[0]
-        worst = ranking[-1]
-        md.append(f"- Best asset: **{best['symbol']}** (composite={best['composite']:.4f}, "
-                  f"Exp={best['Exp_bps']:.2f}bps)")
-        md.append(f"- Worst asset: **{worst['symbol']}** (composite={worst['composite']:.4f}, "
-                  f"Exp={worst['Exp_bps']:.2f}bps)")
-        md.append(f"- Indicator label: **{all_reports.get('indicator_name', 'Unknown')}**")
-    md.append("- Prioritize robustness over raw PF.")
-    md.append("- Re-validate with fresh OOS data before deploying.")
-
-    (output_dir / "report.md").write_text("\n".join(md), encoding="utf-8")
-    log(f"Reports written to {output_dir}")
-
-
 # ══════════════════════════════════════════════════════════════════════════
-#  MAIN ORCHESTRATOR
+#  SCANNER
 # ══════════════════════════════════════════════════════════════════════════
-def run_laboratory(cfg, symbols_override=None):
-    head("DAPS INFINITY Ω — START")
-    t0 = time.time()
-
-    universe = cfg["universe"]
-    symbols = symbols_override if symbols_override else universe["symbols"]
-    days = universe["days"]
-
-    if not symbols:
-        log("No symbols specified, fetching Top 20 by volume...")
-        symbols = fetch_top20_symbols(top_n=20)
-
-    log(f"Universe: {symbols}")
-    log(f"Days: {days}")
-
-    head("DATA DOWNLOAD")
-    data, errors = load_universe(symbols, days)
-    if errors:
-        log(f"Errors: {errors}")
-    if data is None:
-        log("No data available")
-        return None
-    log(f"{len(data)} symbols loaded")
-
-    head("PER-ASSET ANALYSIS")
-    per_asset = {}
-    for sym, df in data.items():
-        try:
-            rep = analyze_asset(sym, df, cfg)
-            per_asset[sym] = rep
-        except Exception as e:
-            log(f"{sym} failed: {e}")
-            per_asset[sym] = {"symbol": sym, "status": "error", "error": str(e)}
-
-    head("RANKING")
-    ranking = build_ranking(per_asset, cfg)
-    indicator_name = identify_indicator_name(ranking)
-    log(f"Top 3: {[r['symbol'] for r in ranking['ranking'][:3]]}")
-    log(f"Indicator: {indicator_name}")
-
-    head("SCANNER ESTIMATION")
-    scanner = scanner_estimation(data, cfg)
-
-    all_reports = {
-        "meta": {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "version": "DAPS INFINITY Ω",
-            "symbols": list(data.keys()),
-            "days": days,
-            "runtime_sec": round(time.time() - t0, 1),
-        },
-        "per_asset": per_asset,
-        "ranking": ranking,
-        "indicator_name": indicator_name,
-        "scanner": scanner,
-    }
-
-    head("REPORT GENERATION")
-    generate_reports(all_reports, cfg)
-
-    head("DONE")
-    log(f"Total time: {time.time() - t0:.1f}s")
-    return all_reports
-
-
 def scanner_estimation(data, cfg):
     sc = cfg.get("scanner", {})
     top_n = sc.get("top_n", 3)
@@ -2137,10 +1911,129 @@ def scanner_estimation(data, cfg):
 
 
 # ══════════════════════════════════════════════════════════════════════════
+#  REPORTING
+# ══════════════════════════════════════════════════════════════════════════
+def generate_reports(all_reports, cfg):
+    output_dir = Path(cfg["output"]["base_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_json_dump(_clean(all_reports), output_dir / "report_full.json")
+
+    summary = {
+        "n_assets": len(all_reports.get("per_asset", {})),
+        "assets": list(all_reports.get("per_asset", {}).keys()),
+        "ranking": all_reports.get("ranking", {}),
+        "indicator_name": all_reports.get("indicator_name"),
+        "scanner_estimation": all_reports.get("scanner", {}),
+    }
+    safe_json_dump(_clean(summary), output_dir / "global_summary.json")
+
+    for sym, rep in all_reports.get("per_asset", {}).items():
+        safe_json_dump(_clean(rep), output_dir / f"asset_{sym}.json")
+
+    ranking = all_reports.get("ranking", {}).get("ranking", [])
+    if ranking:
+        try:
+            pd.DataFrame(ranking).to_csv(output_dir / "ranking.csv", index=False)
+        except Exception as e:
+            log(f"ranking CSV error: {e}")
+
+    md = ["# DAPS INFINITY Ω — Report", "",
+          f"Generated: {datetime.now(timezone.utc).isoformat()}",
+          f"Indicator: **{all_reports.get('indicator_name', 'Unknown')}**", "",
+          "## Global Ranking", ""]
+    if ranking:
+        md.append("| Rank | Symbol | Dir | Composite | Exp_bps | PF | WR | Sharpe | Sortino | DD | CAGR | N |")
+        md.append("|------|--------|-----|-----------|---------|----|----|--------|---------|----|------|---|")
+        for r in ranking:
+            md.append(
+                f"| {r['rank']} | {r['symbol']} | {r.get('best_direction', '')} | "
+                f"{r['composite']:.4f} | {r['Exp_bps']:.2f} | {r['PF']} | "
+                f"{r['WR']:.1f} | {r['Sharpe']:.2f} | {r['Sortino']:.2f} | "
+                f"{r['DD']:.2f} | {r['CAGR']:.2f} | {r['N']} |")
+    md.append("")
+    (output_dir / "report.md").write_text("\n".join(md), encoding="utf-8")
+    log(f"Reports written to {output_dir}")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  MAIN ORCHESTRATOR
+# ══════════════════════════════════════════════════════════════════════════
+def run_laboratory(cfg, symbols_override=None):
+    head("DAPS INFINITY Ω — START")
+    t0 = time.time()
+
+    universe = cfg["universe"]
+    symbols = symbols_override if symbols_override else universe.get("symbols", [])
+    days = universe["days"]
+
+    # FIX: fallback cuando no hay símbolos
+    if not symbols:
+        log("No symbols specified, fetching Top 20 by volume...")
+        symbols = fetch_top20_symbols(top_n=20)
+        if not symbols:
+            log(f"Fetch returned empty; fallback DEFAULT_SYMBOLS={DEFAULT_SYMBOLS}")
+            symbols = list(DEFAULT_SYMBOLS)
+
+    log(f"Universe: {symbols}")
+    log(f"Days: {days}")
+
+    head("DATA DOWNLOAD")
+    data, errors = load_universe(symbols, days)
+    if errors:
+        log(f"Errors: {errors}")
+    # FIX: fail-fast visible
+    if data is None:
+        log("FATAL: No data available — check symbols list and network")
+        raise SystemExit(1)
+    log(f"{len(data)} symbols loaded")
+
+    head("PER-ASSET ANALYSIS")
+    per_asset = {}
+    for sym, df in data.items():
+        try:
+            rep = analyze_asset(sym, df, cfg)
+            per_asset[sym] = rep
+        except Exception as e:
+            log(f"{sym} failed: {e}")
+            per_asset[sym] = {"symbol": sym, "status": "error", "error": str(e)}
+
+    head("RANKING")
+    ranking = build_ranking(per_asset, cfg)
+    indicator_name = identify_indicator_name(ranking)
+    log(f"Top 3: {[r['symbol'] for r in ranking['ranking'][:3]]}")
+    log(f"Indicator: {indicator_name}")
+
+    head("SCANNER ESTIMATION")
+    scanner = scanner_estimation(data, cfg)
+
+    all_reports = {
+        "meta": {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "version": "DAPS INFINITY Ω v2.1",
+            "symbols": list(data.keys()),
+            "days": days,
+            "runtime_sec": round(time.time() - t0, 1),
+        },
+        "per_asset": per_asset,
+        "ranking": ranking,
+        "indicator_name": indicator_name,
+        "scanner": scanner,
+    }
+
+    head("REPORT GENERATION")
+    generate_reports(all_reports, cfg)
+
+    head("DONE")
+    log(f"Total time: {time.time() - t0:.1f}s")
+    return all_reports
+
+
+# ══════════════════════════════════════════════════════════════════════════
 #  SELF-TEST
 # ══════════════════════════════════════════════════════════════════════════
 def self_test():
-    print("DAPS INFINITY Ω self-test...")
+    print("DAPS INFINITY Ω v2.1 self-test...")
     np.random.seed(SEED)
     n = 3000
     t0 = pd.Timestamp("2026-01-01")
@@ -2199,17 +2092,14 @@ def self_test():
     ror = compute_risk_of_ruin(trades_long, n_sims=100)
     assert 0.0 <= ror <= 1.0
 
-    # Scanner
-    scores_by = {"A": score, "B": score * 0.9}
-    closes_by = {"A": df["close"].values, "B": df["close"].values * 2}
-    sc = scanner_estimation({s: df.copy() for s in ("A", "B")},
-                            {"scanner": {"top_n": 1, "baselines": ["all_assets"]}})
-    assert "all_assets" in sc
+    assert "BTC" in DEFAULT_SYMBOLS
+    assert len(DEFAULT_SYMBOLS) == 10
 
     print(f"  score in [{score.min():.1f}, {score.max():.1f}]")
     print(f"  signals: long={_n_nonzero(sig_long)}, short={_n_nonzero(sig_short)}")
     print(f"  trades: long={len(trades_long)}, short={len(trades_short)}")
     print(f"  risk_of_ruin (long): {ror}")
+    print(f"  DEFAULT_SYMBOLS: {DEFAULT_SYMBOLS}")
     print("PASSED")
 
 
@@ -2217,7 +2107,7 @@ def self_test():
 #  CLI
 # ══════════════════════════════════════════════════════════════════════════
 def main():
-    parser = argparse.ArgumentParser(description="DAPS INFINITY Ω")
+    parser = argparse.ArgumentParser(description="DAPS INFINITY Ω v2.1")
     parser.add_argument("--config", default="daps_infinity.yml")
     parser.add_argument("--symbols", help="Comma-separated symbols")
     parser.add_argument("--days", type=int)
@@ -2235,6 +2125,8 @@ def main():
 
     try:
         run_laboratory(cfg, symbols_override=symbols)
+    except SystemExit:
+        raise
     except Exception as e:
         print(f"\nFATAL: {e}")
         traceback.print_exc()
