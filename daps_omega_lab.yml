@@ -1,0 +1,112 @@
+# ═══════════════════════════════════════════════════════════════════════
+# DAPS Ω — MASTER LABORATORY · Configuration
+# Base indicator: DOG Indicator (frozen — no internal changes)
+# ═══════════════════════════════════════════════════════════════════════
+lab_name: daps_omega_master_lab
+
+# ─── Market Universe ──────────────────────────────────────────────────
+market_universe:
+  discover_automatically: true
+  top_volume_n: 50
+  primary_days: 90
+  validation_days: [180, 365]
+  validation_top_n: 20
+  fallback_tickers: [BTC, ETH, SOL, BNB, XRP, ADA, DOGE, AVAX, LINK, LTC, DOT, MATIC, ATOM, NEAR, APT]
+
+# ─── Base Indicator (DOG Indicator, frozen) ───────────────────────────
+base_indicator:
+  signal_type: level
+  signal_params: {threshold: 80}
+  trade_direction: short
+  score_weights:
+    momentum: 0.2
+    trend: 0.2
+    volume: 0.2
+    weakness: 0.2
+    structure: 0.2
+  score_lookbacks:
+    roc: [5, 15, 30]
+    ema_fast: 9
+    ema_mid: 21
+    ema_slow: 50
+    rsi: 14
+    macd: [12, 26, 9]
+    atr: 14
+    volume_ma: 20
+    vwap_ma: 20
+    high_low: 50
+  score_normalization:
+    zscore_window: 500
+    zscore_min_periods: 100
+    tanh_scale: 0.7
+  reference_exit:
+    stop_loss_mode: atr
+    stop_loss_value: 2.5
+    take_profit_mode: rr
+    take_profit_value: 2.5
+    breakeven_trigger: null
+    breakeven_shift: 0.0
+    trail_trigger: null
+    trail_gap: null
+    max_hold_bars: 60
+
+# ─── Trading Costs ────────────────────────────────────────────────────
+trading_costs:
+  commission_basis_points: 10.0
+  slippage_basis_points: 5.0
+  spread_basis_points: 5.0
+  initial_capital: 10000.0
+  risk_per_position: 0.01
+
+# ─── Optimization Grid ────────────────────────────────────────────────
+optimization_grid:
+  stop_loss:
+    modes: [atr, pct, swing, fixed_pct, time_stop, dynamic]
+    atr_multiples: [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+    percentages: [0.5, 1.0, 1.5, 2.0, 3.0]
+    swing_lookbacks: [10, 20, 30, 50]
+    fixed_percents: [0.5, 1.0, 2.0, 3.0]
+    time_stop_bars: [30, 60, 120]
+  take_profit:
+    modes: [rr, atr, pct, score_reversal, score_opposite, partial]
+    risk_reward_ratios: [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0]
+    atr_multiples: [1.0, 1.5, 2.0, 3.0, 4.0]
+    percentages: [0.5, 1.0, 1.5, 2.0]
+    score_reversal_deltas: [10, 20, 30]
+    partial_close_fraction: 0.5
+  breakeven:
+    trigger_levels: [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
+    shift_levels: [0.0, 0.05, 0.10, 0.15, 0.20, 0.25]
+  trailing_stop:
+    trigger_levels: [0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+    gap_levels: [0.5, 1.0, 1.5, 2.0, 2.5]
+
+# ─── Market Analytics ─────────────────────────────────────────────────
+market_analytics:
+  by_hour: true
+  by_session: true
+  by_weekday: true
+  by_volume: true
+  by_volatility: true
+  leverage_levels: [1, 2, 3, 5, 7, 10, 15, 20, 25, 50]
+
+# ─── Statistical Robustness ───────────────────────────────────────────
+statistical_robustness:
+  walkforward_folds: 5
+  out_of_sample_ratio: 0.30
+  bootstrap_iterations: 500
+  montecarlo_iterations: 500
+  permutation_iterations: 500
+  dsr_trial_count: 100
+
+# ─── Certification Tiers ──────────────────────────────────────────────
+certification_tiers:
+  tier_platinum: {min_trades: 30, min_profit_factor: 1.50, min_win_rate: 45, min_sharpe: 1.0, max_drawdown: -5.0}
+  tier_gold:     {min_trades: 20, min_profit_factor: 1.20, min_win_rate: 40, min_sharpe: 0.5, max_drawdown: -10.0}
+  tier_silver:   {min_trades: 10, min_profit_factor: 1.00, min_win_rate: 35, min_sharpe: 0.2, max_drawdown: -15.0}
+
+# ─── Report Output ────────────────────────────────────────────────────
+report_output:
+  directory: "daps_reports"
+  export_csv: true
+  export_markdown: true
