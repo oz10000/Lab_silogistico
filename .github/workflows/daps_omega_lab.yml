@@ -1,0 +1,39 @@
+name: DAPS Ω Master Lab
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1'
+
+jobs:
+  run-master-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install numpy pandas pyyaml requests scipy
+
+      - name: Cache OHLCV data
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: daps-ohlcv-${{ hashFiles('daps_omega_lab.yml') }}-${{ github.run_number }}
+          restore-keys: daps-ohlcv-
+
+      - name: Run DAPS Ω Master Lab
+        run: python daps_omega_lab.py --config daps_omega_lab.yml
+        env:
+          TZ: UTC
+
+      - name: Upload report artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: daps-omega-reports-${{ github.run_number }}
+          path: daps_reports/
