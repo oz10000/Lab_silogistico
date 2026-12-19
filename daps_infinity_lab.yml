@@ -1,0 +1,154 @@
+# ═══════════════════════════════════════════════════════════════════════
+# DAPS Ω INFINITY — RESEARCH LAB · Configuration
+# Base indicator: DOG Indicator (frozen · gold standard)
+# ═══════════════════════════════════════════════════════════════════════
+lab: daps_infinity_research
+
+# ─── Market Universe (auto-discovery) ─────────────────────────────────
+universe:
+  discover_okx_top: 200
+  discover_kraken_top: 200
+  min_bars_required: 10000            # ~7 days of 1m
+  primary_days: 90
+  validation_days: [180, 365]
+  validation_top_n: 30
+  fallback_symbols: [BTC, ETH, DOGE, SOL, BNB, XRP, ADA, LINK, AVAX, LTC, ATOM, NEAR]
+
+# ─── Base Indicator (DOG · frozen) ────────────────────────────────────
+base_indicator:
+  signal_type: level
+  direction: short
+  score_weights: {momentum: 0.2, trend: 0.2, volume: 0.2, weakness: 0.2, structure: 0.2}
+  score_lookbacks:
+    roc: [5, 15, 30]
+    ema_fast: 9
+    ema_mid: 21
+    ema_slow: 50
+    rsi: 14
+    macd: [12, 26, 9]
+    atr: 14
+    volume_ma: 20
+    vwap_ma: 20
+    high_low: 50
+  score_norm: {zscore_window: 500, zscore_min_periods: 100, tanh_scale: 0.7}
+  reference_exit:
+    sl_mode: atr
+    sl_val: 2.5
+    tp_mode: rr
+    tp_val: 2.5
+    be_trigger: null
+    be_shift: 0.0
+    trail_trigger: null
+    trail_gap: null
+    partial_rr: null
+    partial_frac: 0.5
+    max_hold_bars: 60
+
+# ─── Costs ────────────────────────────────────────────────────────────
+costs:
+  commission_bps: 10.0
+  slippage_bps: 5.0
+  spread_bps: 5.0
+  initial_capital: 10000.0
+  risk_per_trade: 0.01
+
+# ─── Score Grid (per-asset optimal activation) ────────────────────────
+score_grid:
+  min: 55
+  max: 100
+  step: 1
+  # For SHORT: trigger = score < (100 - level) → grid covers activation 0..45
+
+# ─── Exit Grid ────────────────────────────────────────────────────────
+exit_grid:
+  stop_loss:
+    modes: [atr, pct, swing, fixed_pct, time_stop, dynamic]
+    atr: [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+    pct: [0.5, 1.0, 1.5, 2.0, 3.0]
+    swing: [10, 20, 30, 50]
+    fixed_pct: [0.5, 1.0, 2.0, 3.0]
+    time_stop: [30, 60, 120]
+  take_profit:
+    modes: [rr, atr, pct, score_reversal, score_opposite, partial]
+    rr: [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0]
+    atr: [1.0, 1.5, 2.0, 3.0, 4.0]
+    pct: [0.5, 1.0, 1.5, 2.0]
+    score_reversal: [10, 20, 30]
+  breakeven:
+    # EXHAUSTIVE: 0.01 → 4.0 ATR, fine increments
+    trigger_start: 0.01
+    trigger_end: 4.0
+    trigger_step: 0.05               # 80 levels
+    shift_start: 0.0
+    shift_end: 1.0
+    shift_step: 0.05                 # 21 levels
+    # Total grid = 80 × 21 = 1680 BE combos per (SL,TP) pair → capped by top-5 SL/TP
+    cap_sl_tp_pairs: 5
+  trailing:
+    modes: [atr, pct, swing, chandelier, dynamic]
+    trigger: [0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+    gap: [0.5, 1.0, 1.5, 2.0, 2.5]
+
+# ─── Experimental Oscillator Lab ──────────────────────────────────────
+oscillator_lab:
+  enabled: true
+  candidates: [rsi, stoch, cci, williams_r, mfi, tsi, ultimate]
+  periods:
+    rsi: [7, 14, 21]
+    stoch: [[14, 3, 3], [21, 5, 5]]
+    cci: [14, 20]
+    williams_r: [14, 20]
+    mfi: [14]
+    tsi: [[25, 13], [13, 7]]
+    ultimate: [[7, 14, 28]]
+  acceptance_criteria:
+    min_pf_improvement: 0.05         # +5% minimum
+    min_expectancy_improvement: 2.0  # +2 bps
+    min_dd_improvement: 0.5          # 0.5% better DD
+    min_sharpe_improvement: 0.10
+    min_trades: 15
+
+# ─── Correlation Analysis ─────────────────────────────────────────────
+correlations:
+  dimensions: [score, volatility, atr, adx, volume, hour, dow, result]
+  methods: [pearson, spearman]
+
+# ─── Analytics ────────────────────────────────────────────────────────
+analytics:
+  hourly: true
+  sessions: true
+  weekday: true
+  volume: true
+  volatility: true
+  leverage: [1, 2, 3, 5, 7, 10, 15, 20, 25, 50]
+
+# ─── Robustness ───────────────────────────────────────────────────────
+robustness:
+  wfo_folds: 5
+  oos_ratio: 0.30
+  bootstrap_iters: 500
+  mc_iters: 500
+  permutation_iters: 500
+  rolling_window_days: 30
+  purged_cv_folds: 5
+  stress_scenarios: [fee_double, slippage_3x, spread_2x]
+
+# ─── Certification ────────────────────────────────────────────────────
+certification:
+  platinum: {min_n: 30, min_pf: 1.50, min_wr: 45, min_sharpe: 1.0, max_dd: -5.0}
+  gold:     {min_n: 14, min_pf: 1.20, min_wr: 40, min_sharpe: 0.5, max_dd: -10.0}
+  silver:   {min_n: 10, min_pf: 1.00, min_wr: 35, min_sharpe: 0.2, max_dd: -15.0}
+
+# ─── Scanner Simulation ───────────────────────────────────────────────
+scanner_simulation:
+  enabled: true
+  portfolio_capital: 10000.0
+  max_concurrent_positions: 5
+  per_symbol_cap: 0.30              # 30% capital max per symbol
+
+# ─── Reports ──────────────────────────────────────────────────────────
+reports:
+  directory: daps_infinity_reports
+  export_csv: true
+  export_markdown: true
+  master_config_name: scanner_master_config.json
