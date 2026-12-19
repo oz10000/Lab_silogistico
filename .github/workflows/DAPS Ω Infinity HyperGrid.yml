@@ -1,0 +1,132 @@
+name: DAPS Ω Infinity HyperGrid
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Primary backtest days"
+        required: false
+        default: "90"
+
+      top_n:
+        description: "Top assets per exchange"
+        required: false
+        default: "200"
+
+      groups:
+        description: "Parallel groups"
+        required: false
+        default: "4"
+
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  TZ: UTC
+  PYTHON_VERSION: "3.11"
+
+jobs:
+
+  infinity-hypergrid:
+
+    name: "Research Group ${{ matrix.group }}"
+    runs-on: ubuntu-latest
+
+    # Cada grupo tiene su propio límite.
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+
+      matrix:
+        group:
+          - 1
+          - 2
+          - 3
+          - 4
+
+    steps:
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install \
+            numpy \
+            pandas \
+            scipy \
+            requests \
+            pyyaml
+
+      - name: Cache OHLCV
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: daps-cache-${{ matrix.group }}-${{ hashFiles('daps_infinity_lab.yml') }}
+          restore-keys: |
+            daps-cache-
+
+      - name: Execute DAPS Ω Infinity
+        run: |
+          python daps_infinity_lab.py \
+            --config daps_infinity_lab.yml \
+            --group ${{ matrix.group }} \
+            --groups 4
+
+      - name: Upload Group Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-group-${{ matrix.group }}
+          path: daps_infinity_reports/
+
+  merge-results:
+
+    name: Merge Final Research
+    needs: infinity-hypergrid
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 60
+
+    steps:
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Download All Reports
+        uses: actions/download-artifact@v4
+        with:
+          path: collected_reports
+
+      - name: Merge Reports
+        run: |
+          python merge_infinity_reports.py
+
+      - name: Upload Final Research
+        uses: actions/upload-artifact@v4
+        with:
+          name: DAPS-Omega-Infinity-HyperGrid-${{ github.run_number }}
+          path: daps_infinity_reports/
+
+      - name: Upload Scanner Master
+        uses: actions/upload-artifact@v4
+        with:
+          name: scanner-master-${{ github.run_number }}
+          path: daps_infinity_reports/scanner_master_config.json
