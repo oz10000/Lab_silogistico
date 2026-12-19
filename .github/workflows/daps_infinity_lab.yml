@@ -1,0 +1,54 @@
+name: DAPS Ω Infinity Research Lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'Primary days (default 90)'
+        default: '90'
+      top_n:
+        description: 'Top N per exchange (default 200)'
+        default: '200'
+  schedule:
+    - cron: '0 3 * * 1'
+
+jobs:
+  infinity-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 720
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install numpy pandas pyyaml requests scipy
+
+      - name: Cache OHLCV
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: daps-infinity-${{ hashFiles('daps_infinity_lab.yml') }}-${{ github.run_number }}
+          restore-keys: daps-infinity-
+
+      - name: Run DAPS Ω Infinity Lab
+        run: python daps_infinity_lab.py --config daps_infinity_lab.yml
+        env:
+          TZ: UTC
+          PYTHONUNBUFFERED: '1'
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: daps-infinity-reports-${{ github.run_number }}
+          path: daps_infinity_reports/
+
+      - name: Upload master scanner config
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: daps-scanner-master-${{ github.run_number }}
+          path: daps_infinity_reports/scanner_master_config.json
