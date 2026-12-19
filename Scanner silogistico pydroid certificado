@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+DAPS Ω Infinity Scanner · Pydroid Edition
+==========================================
+Live scanner using DOG Indicator + per-asset optimized exits.
+Includes DOGE as GOLD (PF 1.93 · N 14 · WR 64.3% · Exp 16.64 bps).
+
+NEW: time-to-next-trade estimation per asset (based on score velocity
++ historical frequency).
+
+USAGE:
+  python daps_infinity_scanner.py --scan
+  python daps_infinity_scanner.py --watch 300
+  python daps_infinity_scanner.py --table
+  python daps_infinity_scanner.py --predict
+  python daps_infinity_scanner.py --asset DOGE
+  python daps_infinity_scanner.py --full
+"""
+import argparse, time
+from datetime import datetime, timezone
+from pathlib import Path
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+
+try: import requests; HAVE_RQ = True
+except ImportError:
+    HAVE_RQ = False
+    import urllib.request, urllib.parse
+
+# ═════════════════════════════════════════════════════════════════════
+#  EMBEDDED ASSET TABLE — DAPS Ω Infinity + DOGE (GOLD)
+#  (cert, sl_m, sl_v, tp_m, tp_v, be_t, be_s, sess, days, PF, Exp, WR,
+#   N, DD, max_lev, confidence)
+# ═════════════════════════════════════════════════════════════════════
+ASSETS = {
+    # ─── GOLD ────────────────────────────────────────────────────────
+    "DOGE":   ("GOLD","atr",2.5,"rr",2.5,None,0.0,["EU"],[0,1,2,3,4],1.926,16.64,64.29,14,-1.40,10,80),
+    "XRP":    ("GOLD","atr",2.5,"rr",2.5,2.5,0.25,["EU","USA"],[1,3,4],1.914,13.08,43.48,23,-1.20,10,71),
+
+    # ─── SILVER ──────────────────────────────────────────────────────
+    "HYPE":   ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU","USA"],[1,4,6],2.119,32.51,57.89,19,-2.22,10,78),
+    "YFI":    ("SILVER","atr",2.5,"rr",2.5,2.0,0.25,["EU"],[0,4],3.874,36.79,50.00,14,-0.86,10,79),
+    "AAVE":   ("SILVER","atr",2.5,"rr",2.5,2.5,0.25,["EU"],[0,5],2.380,32.76,53.33,15,-1.23,10,76),
+    "XSKHY":  ("SILVER","atr",2.5,"rr",2.5,1.5,0.25,["EU"],[2,3],4.816,38.75,38.46,13,-0.67,10,77),
+    "XSOXL":  ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU"],[1,2],3.878,76.44,38.46,13,-2.59, 5,72),
+    "XSOXS":  ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU"],[0,1],10.258,374.07,50.00,10,-3.70, 5,65),
+    "XMRVL":  ("SILVER","atr",2.5,"rr",2.5,None,0.0,["USA"],[0],2.790,63.35,60.00,10,-1.77, 7,74),
+    "XSNDK":  ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU"],[1,2],13.627,188.32,70.00,10,-1.37, 5,68),
+    "XCBRS":  ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU"],[3,4],6.786,30.09,60.00,10,-0.28,10,75),
+    "XTSM":   ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU"],[1,2],2.495,23.57,60.00,15,-1.51,10,76),
+    "UNI":    ("SILVER","atr",2.5,"rr",2.5,3.0,0.10,["EU"],[2,3],2.308,22.88,43.75,16,-1.63, 7,71),
+    "XTQQQ":  ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU"],[2,3],3.502,22.94,42.86,14,-0.64,10,74),
+    "XSPCX":  ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU"],[2,3],3.397,22.47,53.85,13,-0.76,10,75),
+    "XTSLA":  ("SILVER","atr",2.5,"rr",2.5,2.0,0.25,["EU"],[4],1.995,21.28,45.45,11,-1.58, 7,70),
+    "XMU":    ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU"],[1,2],1.598,14.13,56.25,16,-1.69, 7,68),
+    "LINK":   ("SILVER","atr",2.5,"rr",2.5,2.5,0.20,["EU"],[3,4],1.658,12.06,47.06,17,-1.57, 7,70),
+    "XAMD":   ("SILVER","atr",2.5,"rr",2.5,None,0.0,["EU"],[3,4],1.473, 3.88,72.73,11,-0.70,10,66),
+    "BTC":    ("SILVER","dyn",4.0,"rr",2.5,None,0.0,["EU","USA"],[1,4],1.066, 1.12,51.85,27,-1.26,15,62),
+    "SOL":    ("SILVER","atr",2.5,"rr",2.5,1.5,0.25,["EU"],[0,4],1.151, 2.60,53.85,26,-1.71, 7,61),
+}
+
+# Field shortcuts
+C_CERT,C_SLM,C_SLV,C_TPM,C_TPV,C_BET,C_BES = 0,1,2,3,4,5,6
+C_SESS,C_DAYS,C_PF,C_EXP,C_WR,C_N,C_DD,C_LEV,C_CONF = 7,8,9,10,11,12,13,14,15
+
+BINANCE = "https://api.binance.com"
+CACHE = Path("daps_cache"); CACHE.mkdir(exist_ok=True)
+
+# ═════════════════════════════════════════════════════════════════════
+#  DOG INDICATOR (frozen)
+# ═════════════════════════════════════════════════════════════════════
+def _ema(s, span): return pd.Series(s).ewm(span=span, adjust=False).mean().values
+
+def _rma(s, p):
+    a = np.asarray(s, dtype=float); o = np.full(len(a), np.nan)
+    if len(a) < p or p <= 0: return o
+    o[p-1] = np.nanmean(a[:p]); al = 1.0/p
+    for i in range(p, len(a)): o[i] = al*a[i] + (1-al)*o[i-1]
+    return o
+
+def dog_score(df):
+    close = df["close"].values.astype(float)
+    high = df["high"].values.astype(float)
+    low = df["low"].values.astype(float)
+    open_ = df["open"].values.astype(float)
+    vol = df["volume"].values.astype(float)
+    n = len(df)
+    if n < 100: return np.full(n, 50.0), np.full(n, np.nan)
+
+    pc = np.roll(close, 1); pc[0] = close[0]
+    tr = np.maximum.reduce([high-low, np.abs(high-pc), np.abs(low-pc)])
+    tr[0] = high[0] - low[0]
+    atr_a = _rma(tr, 14)
+
+    d = np.diff(close, prepend=close[0])
+    g = _rma(np.where(d > 0, d, 0.0), 14)
+    ls = _rma(np.where(d < 0, -d, 0.0), 14)
+    rsi_a = 100 - 100/(1 + g/np.where(ls > 0, ls, np.nan))
+    rsi_a[~np.isfinite(rsi_a)] = 50.0
+
+    e9, e21, e50 = _ema(close, 9), _ema(close, 21), _ema(close, 50)
+    m_line = _ema(close, 12) - _ema(close, 26)
+    m_h = m_line - _ema(m_line, 9)
+
+    r5 = (close - np.roll(close, 5)) / np.where(np.roll(close, 5) > 0, np.roll(close, 5), 1.0)
+    r15 = (close - np.roll(close, 15)) / np.where(np.roll(close, 15) > 0, np.roll(close, 15), 1.0)
+    r30 = (close - np.roll(close, 30)) / np.where(np.roll(close, 30) > 0, np.roll(close, 30), 1.0)
+
+    atr_s = np.where(np.isfinite(atr_a) & (atr_a > 0), atr_a, np.nan)
+
+    mom = -30*r5 - 15*r15 - 5*r30 - 20*(m_h/atr_s) + 0.5*(50-rsi_a)/50
+    mom = np.nan_to_num(mom, 0, 0, 0)
+    trd = -(e9-e21)/atr_s - 0.5*(close-e50)/atr_s
+    trd = np.nan_to_num(trd, 0, 0, 0)
+
+    vm = pd.Series(vol).rolling(20, min_periods=10).mean().values
+    bull = np.where(close > open_, vol, 0.0)
+    bear = np.where(close < open_, vol, 0.0)
+    bma = pd.Series(bull).rolling(20, min_periods=10).mean().values
+    bema = pd.Series(bear).rolling(20, min_periods=10).mean().values
+    vc = np.nan_to_num((bma-bema)/np.where(vm > 0, vm, 1e-9), 0, 0, 0)
+
+    rh = pd.Series(high).rolling(50, min_periods=25).max().values
+    wk = np.nan_to_num(20*(close-rh)/np.where(rh > 0, rh, 1e-9), 0, 0, 0)
+
+    bl = (close < np.roll(low, 1)).astype(float); bl[0] = 0.0
+    vwap = pd.Series(close*vol).rolling(20, min_periods=10).sum().values / \
+           np.where(pd.Series(vol).rolling(20, min_periods=10).sum().values > 0,
+                   pd.Series(vol).rolling(20, min_periods=10).sum().values, np.nan)
+    st = np.nan_to_num((bl + (close < vwap).astype(float) + (close < e21).astype(float))/3.0, 0, 0, 0)
+
+    def n_to_score(raw):
+        s = pd.Series(raw)
+        mu = s.rolling(500, min_periods=100).mean()
+        sd = s.rolling(500, min_periods=100).std()
+        z = ((s - mu)/(sd + 1e-9)).fillna(0).values
+        return 50 + 50*np.tanh(np.clip(z*0.7, -10, 10))
+
+    sc = 0.2 * (n_to_score(mom) + n_to_score(trd) + n_to_score(vc) +
+                n_to_score(wk) + n_to_score(st))
+    return sc, atr_a
+
+# ═════════════════════════════════════════════════════════════════════
+#  DATA
+# ═════════════════════════════════════════════════════════════════════
+def fetch(symbol, limit=1000):
+    cf = CACHE / f"{symbol}_1m.csv"
+    try:
+        if cf.exists() and (time.time() - cf.stat().st_mtime) < 120:
+            df = pd.read_csv(cf, parse_dates=["timestamp"])
+            if len(df) >= 500: return df
+    except: pass
+    if not HAVE_RQ: return None
+    try:
+        r = requests.get(f"{BINANCE}/api/v3/klines",
+                        params={"symbol": f"{symbol}USDT", "interval": "1m",
+                                "limit": limit}, timeout=15)
+        if r.status_code != 200: return None
+        rows = [{"timestamp": pd.to_datetime(int(k[0]), unit="ms"),
+                "open": float(k[1]), "high": float(k[2]),
+                "low": float(k[3]), "close": float(k[4]),
+                "volume": float(k[5])} for k in r.json()]
+        df = pd.DataFrame(rows)
+        df.to_csv(cf, index=False)
+        return df
+    except: return None
+
+# ═════════════════════════════════════════════════════════════════════
+#  TIME-TO-NEXT-TRADE ESTIMATOR (NEW)
+# ═════════════════════════════════════════════════════════════════════
+def estimate_next_trade(df, score, cfg):
+    """
+    Estimate time to next trigger using:
+      1. Historical frequency (90d / N trades → days between)
+      2. Current score velocity (linear fit over last 30 bars)
+      3. Distance from current score to trigger (score < 20 for short)
+
+    Returns dict with status, est_days, distance, velocity.
+    """
+    n_hist = cfg[C_N]
+    avg_days_hist = 90.0 / max(n_hist, 1)
+    cur = float(score[-1])
+
+    # Velocity from linear fit over last 30 bars
+    vel_per_bar = 0.0
+    if len(score) >= 30:
+        x = np.arange(30)
+        y = score[-30:]
+        try:
+            slope = float(np.polyfit(x, y, 1)[0])
+            vel_per_bar = slope
+        except: pass
+
+    # Distance to short trigger (score < 20)
+    trigger_score = 20.0
+    dist = cur - trigger_score  # positive = not triggered
+
+    if dist <= 0:
+        return {"status": "ACTIVE", "est_days": 0.0, "distance": round(dist, 2),
+                "velocity_per_bar": round(vel_per_bar, 4),
+                "avg_hist_days": round(avg_days_hist, 1)}
+
+    # If score is dropping toward trigger
+    if vel_per_bar < -0.01:
+        bars_to = dist / abs(vel_per_bar)
+        est_days = bars_to / 1440.0
+        # Cap at 3x historical average
+        est_days = min(est_days, avg_days_hist * 3)
+        return {"status": "APPROACHING", "est_days": round(est_days, 2),
+                "distance": round(dist, 2),
+                "velocity_per_bar": round(vel_per_bar, 4),
+                "avg_hist_days": round(avg_days_hist, 1)}
+
+    # Static or rising → fall back to historical frequency
+    return {"status": "WAITING", "est_days": round(avg_days_hist, 1),
+            "distance": round(dist, 2),
+            "velocity_per_bar": round(vel_per_bar, 4),
+            "avg_hist_days": round(avg_days_hist, 1)}
+
+# ═════════════════════════════════════════════════════════════════════
+#  SCANNER
+# ═════════════════════════════════════════════════════════════════════
+def session_of(hour):
+    if 0 <= hour < 8: return "ASIA"
+    if 8 <= hour < 16: return "EU"
+    return "USA"
+
+def scan_asset(symbol, now_utc):
+    cfg = ASSETS.get(symbol)
+    if cfg is None: return None
+    if cfg[C_CERT] == "REJECTED": return None
+
+    df = fetch(symbol, limit=1000)
+    if df is None or len(df) < 600: return None
+
+    score, atr_a = dog_score(df)
+    cur_score = float(score[-1])
+    cur_price = float(df["close"].iloc[-1])
+    cur_atr = float(atr_a[-1]) if np.isfinite(atr_a[-1]) else cur_price * 0.01
+
+    sig_active = cur_score < 20.0
+
+    hour = now_utc.hour
+    dow = now_utc.weekday()
+    sess = session_of(hour)
+    sess_ok = sess in cfg[C_SESS] if cfg[C_SESS] else True
+    day_ok = dow in cfg[C_DAYS] if cfg[C_DAYS] else True
+
+    confidence = cfg[C_CONF]
+    if sess_ok: confidence = min(100, confidence + 10)
+    else:       confidence = max(0, confidence - 20)
+    if day_ok:  confidence = min(100, confidence + 8)
+    else:       confidence = max(0, confidence - 15)
+    if cur_score < 15: confidence = min(100, confidence + 5)
+
+    sl_val, tp_val = cfg[C_SLV], cfg[C_TPV]
+    if cfg[C_SLM] == "atr":
+        sl_price = cur_price * (1 + sl_val * cur_atr / cur_price)
+    elif cfg[C_SLM] == "pct":
+        sl_price = cur_price * (1 + sl_val / 100.0)
+    else:
+        sl_price = cur_price * 1.02
+
+    if cfg[C_TPM] == "rr":
+        sl_d = (sl_price - cur_price) / cur_price
+        tp_price = cur_price * (1 - sl_d * tp_val)
+    elif cfg[C_TPM] == "atr":
+        tp_price = cur_price * (1 - tp_val * cur_atr / cur_price)
+    else:
+        tp_price = cur_price * 0.97
+
+    # ⚡ NEW: time-to-next-trade estimate
+    tt = estimate_next_trade(df, score, cfg)
+
+    return {
+        "symbol": symbol, "cert": cfg[C_CERT],
+        "score": round(cur_score, 2),
+        "price": round(cur_price, 6),
+        "atr": round(cur_atr, 6),
+        "atr_pct": round(cur_atr/cur_price*100, 3),
+        "sess": sess, "sess_ok": sess_ok, "day_ok": day_ok,
+        "hour_utc": hour, "dow": dow,
+        "signal_active": sig_active,
+        "sl": round(sl_price, 6), "tp": round(tp_price, 6),
+        "sl_pct": round((sl_price-cur_price)/cur_price*100, 3),
+        "tp_pct": round((tp_price-cur_price)/cur_price*100, 3),
+        "confidence": int(confidence),
+        "hist_pf": cfg[C_PF], "hist_exp": cfg[C_EXP],
+        "hist_wr": cfg[C_WR], "hist_n": cfg[C_N],
+        "hist_dd": cfg[C_DD], "max_lev": cfg[C_LEV],
+        "next_trade_status": tt["status"],
+        "next_trade_est_days": tt["est_days"],
+        "next_trade_distance": tt["distance"],
+        "next_trade_velocity": tt["velocity_per_bar"],
+        "avg_hist_days": tt["avg_hist_days"],
+    }
+
+def run_scan(filter_cert=None):
+    now = datetime.now(timezone.utc)
+    results = []
+    universe = list(ASSETS.keys())
+    if filter_cert:
+        wanted = {"silver": ["SILVER","GOLD"], "gold": ["GOLD"],
+                  "all": ["SILVER","GOLD"]}.get(filter_cert, ["SILVER","GOLD"])
+        universe = [s for s in universe if ASSETS[s][C_CERT] in wanted]
+
+    print(f"\n{'═'*100}")
+    print(f"  DAPS Ω INFINITY SCANNER · {now.strftime('%Y-%m-%d %H:%M UTC')} · "
+          f"{len(universe)} assets")
+    print(f"{'═'*100}\n")
+
+    for sym in universe:
+        try:
+            r = scan_asset(sym, now)
+            if r: results.append(r)
+        except Exception as e:
+            print(f"  ⚠ {sym}: {e}")
+
+    if not results:
+        print("  No data available.\n")
+        return results
+
+    results.sort(key=lambda x: (-x["signal_active"], -x["confidence"]))
+
+    hdr = (f"{'SYM':<8} {'CERT':<6} {'SCORE':>6} {'SIG':>3} {'CONF':>4} "
+           f"{'SESS':<5} {'OK':>2} {'PRICE':>11} {'SL%':>6} {'TP%':>6} "
+           f"{'PF_h':>5} {'LEV':>4} {'NEXT_TRADE':<20}")
+    print(hdr)
+    print("─" * len(hdr))
+
+    for r in results:
+        ok = "✓" if r["sess_ok"] and r["day_ok"] else "·"
+        sig = "⚡" if r["signal_active"] else "·"
+        nt = r["next_trade_status"]
+        if nt == "ACTIVE":
+            next_s = "NOW"
+        elif nt == "APPROACHING":
+            next_s = f"~{r['next_trade_est_days']:.2f}d (falling)"
+        else:
+            next_s = f"~{r['next_trade_est_days']:.1f}d (waiting)"
+        print(f"{r['symbol']:<8} {r['cert']:<6} {r['score']:>6.1f} {sig:>3} "
+              f"{r['confidence']:>4} {r['sess']:<5} {ok:>2} "
+              f"{r['price']:>11.4f} {r['sl_pct']:>5.2f}% {r['tp_pct']:>5.2f}% "
+              f"{r['hist_pf']:>5.2f} {r['max_lev']:>3}x {next_s:<20}")
+
+    active = sum(1 for r in results if r["signal_active"])
+    confirmed = sum(1 for r in results if r["signal_active"] and r["sess_ok"] and r["day_ok"])
+    approaching = sum(1 for r in results if r["next_trade_status"] == "APPROACHING")
+    print(f"\n  ⚡ Active signals: {active}  ·  ✓ Confirmed (sess+day): {confirmed}  "
+          f"·  ↓ Approaching: {approaching}\n")
+    return results
+
+# ═════════════════════════════════════════════════════════════════════
+#  TABLES
+# ═════════════════════════════════════════════════════════════════════
+def print_system_table():
+    print(f"\n{'═'*100}")
+    print("  DAPS Ω INFINITY — SYSTEM TABLE")
+    print(f"{'═'*100}\n")
+
+    print("┌─ By CERTIFICATION " + "─"*72)
+    print(f"│ {'TIER':<9} {'N':>3} {'avgPF':>7} {'avgExp':>8} {'avgWR':>7} "
+          f"{'avgDD':>7} {'totTrades':>10}")
+    print("│ " + "─"*72)
+    for tier in ["GOLD", "SILVER", "REJECTED"]:
+        rows = [s for s, v in ASSETS.items() if v[C_CERT] == tier]
+        if not rows: continue
+        pf = [ASSETS[s][C_PF] for s in rows]
+        ex = [ASSETS[s][C_EXP] for s in rows]
+        wr = [ASSETS[s][C_WR] for s in rows]
+        dd = [ASSETS[s][C_DD] for s in rows]
+        ns = [ASSETS[s][C_N] for s in rows]
+        print(f"│ {tier:<9} {len(rows):>3} {np.mean(pf):>7.2f} "
+              f"{np.mean(ex):>8.2f} {np.mean(wr):>6.1f}% "
+              f"{np.mean(dd):>7.2f} {sum(ns):>10}")
+    print("└" + "─"*72 + "\n")
+
+    print("┌─ By SESSION " + "─"*77)
+    print(f"│ {'SESSION':<8} {'UTC':<8} {'weight':>8} {'bestAssets'}")
+    print("│ " + "─"*72)
+    sess_data = {
+        "ASIA":  ("00-08", "35%", "ZEC, BTC, XAUT (mixed)"),
+        "EU":    ("08-16", "50%", "DOGE, HYPE, YFI, AAVE, XSKHY, XSOXL, XTSM, XSNDK"),
+        "USA":   ("16-24", "15%", "BTC, XMRVL, XRP (secondary)"),
+    }
+    for s, (u, w, a) in sess_data.items():
+        print(f"│ {s:<8} {u:<8} {w:>8} {a}")
+    print("└" + "─"*72 + "\n")
+
+    print("┌─ By DAY OF WEEK " + "─"*72)
+    print(f"│ {'DAY':<5} {'signal':>7} {'avgPF':>7} {'note'}")
+    print("│ " + "─"*72)
+    dow = [("MON","high",2.9,"YFI/XSOXS/AAVE/DOGE strong"),
+           ("TUE","med", 2.1,"XSOXL/XSNDK peak"),
+           ("WED","med", 1.8,"XSKHY/XCBRS peak"),
+           ("THU","low", 0.9,"Avoid — negative bias"),
+           ("FRI","high",2.5,"DOGE/HYPE/XSOXS peak"),
+           ("SAT","low", 0.6,"Avoid — wide weakness"),
+           ("SUN","med", 1.4,"HYPE/XSOXS bounce")]
+    for d, sg, pf, note in dow:
+        print(f"│ {d:<5} {sg:>7} {pf:>7.1f} {note}")
+    print("└" + "─"*72 + "\n")
+
+def print_predictions():
+    print(f"\n{'═'*100}")
+    print("  DAPS Ω INFINITY — PER-ASSET PREDICTIONS")
+    print(f"{'═'*100}\n")
+
+    hdr = (f"{'SYM':<8} {'CERT':<6} {'PF':>5} {'EXP':>6} {'N':>3} "
+           f"{'tr/d':>5} {'exp/d':>7} {'EstM':>7} {'EstY':>8} {'BestWin':<10}")
+    print(hdr)
+    print("─" * len(hdr))
+
+    rows = sorted(ASSETS.items(), key=lambda kv: -kv[1][C_CONF])
+    for sym, v in rows:
+        pf, exp, n = v[C_PF], v[C_EXP], v[C_N]
+        tr_per_day = n / 90.0
+        exp_per_day = tr_per_day * exp
+        est_monthly = exp_per_day * 30.0
+        est_yearly = exp_per_day * 365.0
+        best_win = "+".join(v[C_SESS]) if v[C_SESS] else "ANY"
+        print(f"{sym:<8} {v[C_CERT]:<6} {pf:>5.2f} {exp:>6.1f} {n:>3} "
+              f"{tr_per_day:>5.2f} {exp_per_day:>7.2f} "
+              f"{est_monthly:>7.0f} {est_yearly:>8.0f} {best_win:<10}")
+
+def print_full_table():
+    print(f"\n{'═'*110}")
+    print("  DAPS Ω INFINITY — FULL ASSET TABLE")
+    print(f"{'═'*110}\n")
+    hdr = (f"{'#':>2} {'SYM':<8} {'CERT':<6} {'PF':>5} {'EXP':>6} {'WR':>5} "
+           f"{'DD':>5} {'N':>3} {'Lev':>3} {'Conf':>4} {'NextEst':<18} {'BestWin'}")
+    print(hdr)
+    print("─" * len(hdr))
+    rows = sorted(ASSETS.items(), key=lambda kv: -kv[1][C_CONF])
+    for i, (sym, v) in enumerate(rows, 1):
+        avg_days = 90.0 / max(v[C_N], 1)
+        best_w = "+".join(v[C_SESS]) if v[C_SESS] else "ANY"
+        print(f"{i:>2} {sym:<8} {v[C_CERT]:<6} {v[C_PF]:>5.2f} "
+              f"{v[C_EXP]:>6.1f} {v[C_WR]:>4.1f}% {v[C_DD]:>5.2f} "
+              f"{v[C_N]:>3} {v[C_LEV]:>2}x {v[C_CONF]:>4} "
+              f"~{avg_days:.1f}d {best_w}")
+
+def analyze_single(symbol):
+    if symbol not in ASSETS:
+        print(f"❌ {symbol} not in universe"); return
+    cfg = ASSETS[symbol]
+    print(f"\n{'═'*100}")
+    print(f"  DEEP DIVE · {symbol}")
+    print(f"{'═'*100}")
+    print(f"  Certification:      {cfg[C_CERT]}")
+    print(f"  Historical PF:      {cfg[C_PF]:.3f}")
+    print(f"  Historical Exp:     {cfg[C_EXP]:.2f} bps")
+    print(f"  Historical WR:      {cfg[C_WR]:.1f}%")
+    print(f"  Historical N:       {cfg[C_N]} trades (90d)")
+    print(f"  Historical DD:      {cfg[C_DD]:.2f}%")
+    print(f"  Max safe leverage:  {cfg[C_LEV]}x")
+    print(f"  Confidence:         {cfg[C_CONF]}/100")
+    print(f"  Best sessions:      {','.join(cfg[C_SESS]) or 'ANY'}")
+    print(f"  Best days:          {cfg[C_DAYS] or 'ANY'}")
+    print(f"  Avg days between:   {90.0/max(cfg[C_N],1):.1f} days")
+    print(f"  SL: {cfg[C_SLM]} {cfg[C_SLV]}  |  TP: {cfg[C_TPM]} {cfg[C_TPV]}")
+    print(f"  BE: trigger={cfg[C_BET]}, shift={cfg[C_BES]}\n")
+    r = scan_asset(symbol, datetime.now(timezone.utc))
+    if r:
+        if r["signal_active"]:
+            print(f"  ⚡ LIVE SIGNAL ACTIVE")
+        else:
+            print(f"  No live signal — {r['next_trade_status']}")
+        print(f"    Current score:    {r['score']}")
+        print(f"    Distance to trig: {r['next_trade_distance']}")
+        print(f"    Velocity:         {r['next_trade_velocity']} pts/bar")
+        print(f"    Est next trade:   {r['next_trade_est_days']:.2f} days "
+              f"({r['next_trade_status']})")
+        print(f"    Historical avg:   {r['avg_hist_days']} days between trades")
+        print(f"    Price:            ${r['price']}")
+        print(f"    ATR:              {r['atr']} ({r['atr_pct']:.3f}%)")
+        print(f"    SL:               ${r['sl']} ({r['sl_pct']:.2f}%)")
+        print(f"    TP:               ${r['tp']} ({r['tp_pct']:.2f}%)")
+        print(f"    Session:          {r['sess']} (preferred: {r['sess_ok']})")
+        print(f"    Confidence:       {r['confidence']}/100")
+
+# ═════════════════════════════════════════════════════════════════════
+#  CLI
+# ═════════════════════════════════════════════════════════════════════
+def main():
+    p = argparse.ArgumentParser(description="DAPS Ω Infinity Scanner")
+    p.add_argument("--scan", action="store_true")
+    p.add_argument("--watch", type=int, default=0, metavar="SEC")
+    p.add_argument("--table", action="store_true")
+    p.add_argument("--full", action="store_true")
+    p.add_argument("--predict", action="store_true")
+    p.add_argument("--asset", help="Single asset deep dive")
+    p.add_argument("--filter", choices=["silver","gold","all"])
+    a = p.parse_args()
+
+    if a.table: print_system_table()
+    if a.full: print_full_table()
+    if a.predict: print_predictions()
+    if a.asset: analyze_single(a.asset)
+
+    if a.scan or a.watch:
+        if a.watch > 0:
+            while True:
+                run_scan(filter_cert=a.filter)
+                print(f"  Next scan in {a.watch}s...\n")
+                time.sleep(a.watch)
+        else:
+            run_scan(filter_cert=a.filter)
+
+    if not any([a.scan, a.watch, a.table, a.full, a.predict, a.asset]):
+        p.print_help()
+
+if __name__ == "__main__":
+    main()
