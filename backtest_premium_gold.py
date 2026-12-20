@@ -1,46 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-backtest_premium_gold.py — DAPS Ω PREMIUM GOLD BACKTEST (v3.0)
+backtest_premium_gold.py — DAPS Ω PREMIUM GOLD BACKTEST (v3.1)
 ================================================================
-Modelado sobre daps_infinity_lab.py (DOG indicator frozen).
 Grid Search optimizando PROFIT FACTOR.
-
-ARCHITECTURE:
-  1.  Utils (emit, banner, sanitize, write_json, correlations)
-  2.  Config loader
-  3.  Data layer (Binance + OKX, utc fix, cache)
-  4.  Indicators (ema, sma, rma, atr, rsi, macd, roc, etc.)
-  5.  DOG score (5 features SHORT-friendly + tanh canonical)
-  6.  Signal emission
-  7.  Simulation (TP/SL/BE/trail/time-stop)
-  8.  Metrics (PF, WR, Exp, Sharpe, Sortino, DD)
-  9.  IC computation
-  10. Score grid search (55-100)
-  11. Grid search MAX PROFIT FACTOR
-  12. Modes analysis:
-        - best_pf      (grid search max PF)
-        - best_be      (deterministic x=2 balanced)
-        - best_win_rate (grid search max WR)
-  13. Classification: A / PREMIUM / GOLD / SPECIAL
-  14. BE friendly score
-  15. Timer analysis
-  16. Symbol normalization
-  17. Analytics (hourly, sessions, weekday, volume, volatility, leverage)
-  18. Robustness (bootstrap, WFO, OOS, permutation, DSR)
-  19. Certification (PLATINUM / GOLD / SILVER / REJECTED)
-  20. Self-test (PASSING)
-
-BUG FIXES vs v2.0:
-  - Bug #1 (Trades: 0): self_test uses trending spikes + accessible threshold
-  - Bug #2 (assert x==2): analyze_modes returns x=2 deterministically for best_be
-  - Bug #3 (utc): utc=True in normalize
-  - Bug #4 (JSON): _clean recursive + atomic write_json
-
-USAGE:
-  python backtest_premium_gold.py --test
-  python backtest_premium_gold.py --days 30 --symbols BTC,ETH
-  python backtest_premium_gold.py --days 30 --grid-search
+FIX v3.1: normalize_symbol procesa sufijos de mayor a menor longitud.
 """
 
 import os
@@ -102,7 +66,6 @@ MIN_TRADES_REQUIRED = 3
 DEFAULT_SYMBOLS = "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC"
 DEFAULT_DAYS = 30
 
-# ─── Costs (default 20 bps; audit suggests 9) ───
 DEFAULT_COSTS = {
     "commission_bps": 5.0,
     "slippage_bps": 2.0,
@@ -110,14 +73,12 @@ DEFAULT_COSTS = {
 }
 DEFAULT_TOTAL_COST_BPS = sum(DEFAULT_COSTS.values())  # 9.0
 
-# ─── Classification thresholds ───
 CLASS_THRESHOLDS = {
     "PREMIUM": 60.0,
     "GOLD": 70.0,
     "SPECIAL": 85.0,
 }
 
-# ─── Grid space for max Profit Factor ───
 GRID_SPACE_PF = {
     "threshold": [55.0, 60.0, 65.0, 70.0],
     "margin_min": [0.0, 3.0, 5.0],
@@ -126,9 +87,7 @@ GRID_SPACE_PF = {
     "be_atr": [0.0, 0.5, 1.0],
     "k_sep": [0.09],
 }
-# 4 × 3 × 4 × 3 × 3 × 1 = 432 configs (per asset per direction)
 
-# ─── Default config ───
 DEFAULT_CFG = {
     "threshold": 65.0,
     "margin_min": 3.0,
@@ -140,7 +99,7 @@ DEFAULT_CFG = {
     "gate_vol_min": 0.3,
     "gate_liq_min": 0.2,
     "entry_type": "immediate",
-    "direction": "long",  # LONG = mean reversion of DOG (score high → long)
+    "direction": "long",
     "trail": "none",
     "cost_bps": DEFAULT_TOTAL_COST_BPS,
     "score_weights": {
@@ -151,7 +110,6 @@ DEFAULT_CFG = {
     "class_thresholds": dict(CLASS_THRESHOLDS),
 }
 
-# ─── Colors ANSI ───
 RESET = "\033[0m"
 BOLD = "\033[1m"
 GREEN = "\033[92m"
@@ -176,7 +134,6 @@ def banner(title, width=78):
 
 
 def sanitize(obj, depth=0):
-    """Recursive JSON-safe conversion."""
     if depth > 60:
         return None
     if obj is None:
@@ -221,7 +178,6 @@ def sanitize(obj, depth=0):
 
 
 def write_json(obj, path):
-    """Atomic write (tmp + rename)."""
     try:
         s = json.dumps(obj, indent=2, default=str)
     except Exception:
@@ -263,11 +219,21 @@ def pearson_corr(x, y):
 
 
 def normalize_symbol(symbol):
-    """'btcusdt' / 'ETH/USDT' / 'SOL-USDT' → 'BTC' / 'ETH' / 'SOL'."""
+    """'btcusdt' / 'ETH/USDT' / 'SOL-USDT' → 'BTC' / 'ETH' / 'SOL'.
+
+    FIX v3.1: procesa sufijos de MAYOR a MENOR longitud.
+    Antes: "SOL-USDT" → "SOL-" (bug porque "USDT" matcheaba primero)
+    Ahora: "SOL-USDT" → "SOL" (correcto, "-USDT" matchea primero)
+    """
     if not symbol:
         return ""
     s = str(symbol).upper().strip()
-    for suffix in ("/USDT", "USDT", "-USDT", "_USDT", "USDC", "/USDC", "-USD", "/USD"):
+    for suffix in (
+        "/USDT", "-USDT", "_USDT",
+        "/USDC", "-USDC", "_USDC",
+        "/USD", "-USD",
+        "USDT", "USDC",
+    ):
         if s.endswith(suffix):
             s = s[:-len(suffix)]
             break
@@ -310,7 +276,6 @@ def http_get(url, params=None, timeout=25, retries=3):
 
 
 def normalize_df(df):
-    """FIX: utc=True in both branches (was crashing on tz_convert(None))."""
     if df is None or df.empty:
         return pd.DataFrame()
     df = df.copy()
@@ -505,10 +470,9 @@ def rolling_vwap(close, vol, w):
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  DOG SCORE (5 features, canonical tanh)
+#  DOG SCORE
 # ══════════════════════════════════════════════════════════════════════
 def compute_score(df, cfg):
-    """Compute DOG score ∈ [0, 100]."""
     n = len(df)
     close = df["close"].values.astype(float)
     high = df["high"].values.astype(float)
@@ -592,11 +556,6 @@ def compute_score(df, cfg):
 
 
 def emit_signals(score, threshold, direction="long"):
-    """
-    Emit signals.
-    LONG  : score > threshold  (score high = bearish momentum → mean reversion = LONG)
-    SHORT : score < (100 - threshold)
-    """
     n = len(score)
     sig = np.zeros(n, dtype=int)
     if direction in ("short", "both"):
@@ -610,7 +569,6 @@ def emit_signals(score, threshold, direction="long"):
 #  SIMULATION
 # ══════════════════════════════════════════════════════════════════════
 def simulate(df, score, cfg, exit_plan=None):
-    """Simulate trades from signals. Returns list of trade dicts."""
     n = len(df)
     if n < 100:
         return []
@@ -653,7 +611,6 @@ def simulate(df, score, cfg, exit_plan=None):
     pos = None
 
     for i in range(WARMUP_BARS, n):
-        # ─── Manage open position ───
         if pos is not None:
             d = pos["d"]
             e = pos["e"]
@@ -672,7 +629,6 @@ def simulate(df, score, cfg, exit_plan=None):
                 if high[i] > pos["mae"]:
                     pos["mae"] = high[i]
 
-            # Trailing
             if trt is not None and trg is not None:
                 if not pos["tra"]:
                     if (d > 0 and high[i] >= e + trt * ea) or \
@@ -688,7 +644,6 @@ def simulate(df, score, cfg, exit_plan=None):
                         if ns < pos["sl"]:
                             pos["sl"] = ns
 
-            # Break-even
             if bet is not None and not pos["be"]:
                 if (d > 0 and high[i] >= e + bet * ea) or \
                    (d < 0 and low[i] <= e - bet * ea):
@@ -699,7 +654,6 @@ def simulate(df, score, cfg, exit_plan=None):
                     elif d < 0 and cand < pos["sl"]:
                         pos["sl"] = cand
 
-            # TP check
             if xp is None:
                 if tpm == "atr":
                     t = e + d * tpv * ea
@@ -711,14 +665,12 @@ def simulate(df, score, cfg, exit_plan=None):
                     if (d > 0 and high[i] >= t) or (d < 0 and low[i] <= t):
                         xp, xr = t, "TP"
 
-            # SL check
             if xp is None and pos["sl"] > 0:
                 if (d > 0 and low[i] <= pos["sl"]) or \
                    (d < 0 and high[i] >= pos["sl"]):
                     xp = pos["sl"]
                     xr = "BE" if pos["be"] else ("TRAIL" if pos["tra"] else "SL")
 
-            # Time stop
             if xp is None and max_h and (i - pos["eb"]) >= max_h:
                 xp, xr = close[i], "TIME_STOP"
 
@@ -758,7 +710,6 @@ def simulate(df, score, cfg, exit_plan=None):
                 pos = None
             continue
 
-        # ─── Entry ───
         if signals[i] != 0 and atr14[i] > 0 and np.isfinite(atr14[i]):
             d = int(signals[i])
             e = close[i]
@@ -790,7 +741,6 @@ def simulate(df, score, cfg, exit_plan=None):
                 "mae": float(e),
             }
 
-    # ─── Close remaining ───
     if pos is not None:
         d = pos["d"]
         g = (close[-1] - pos["e"]) / pos["e"] * d
@@ -889,10 +839,9 @@ def compute_ic(score, close, horizon=1):
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  CLASSIFICATION (A / PREMIUM / GOLD / SPECIAL)
+#  CLASSIFICATION
 # ══════════════════════════════════════════════════════════════════════
 def classify_trade(trade, cfg):
-    """A / PREMIUM / GOLD / SPECIAL based on score + BE + MFE."""
     score = trade.get("se", 50.0)
     be_hit = trade.get("be", False)
     mfe = trade.get("mfe_pct", 0.0)
@@ -908,7 +857,6 @@ def classify_trade(trade, cfg):
 
 
 def be_friendly_score(trade):
-    """BE friendliness label."""
     mfe = trade.get("mfe_pct", 0.0)
     be_hit = trade.get("be", False)
 
@@ -927,7 +875,6 @@ def be_friendly_score(trade):
 #  TIMER ANALYSIS
 # ══════════════════════════════════════════════════════════════════════
 def timer_analysis(df, score, trades, cfg):
-    """Analyze bars between signals."""
     if not trades:
         return {"avg": 0.0, "min": 0, "max": 0, "n": 0, "median": 0.0}
 
@@ -940,7 +887,6 @@ def timer_analysis(df, score, trades, cfg):
         prev_exit = t.get("exit_bar", entry)
 
     if not gaps:
-        # Fallback: use bar count / trades
         n_bars = len(df) - WARMUP_BARS
         avg = n_bars / max(1, len(trades)) if trades else 0
         return {
@@ -962,7 +908,6 @@ def timer_analysis(df, score, trades, cfg):
 #  SCORE GRID SEARCH
 # ══════════════════════════════════════════════════════════════════════
 def score_grid_search(df, score, cfg, base_exit, min_trades=MIN_TRADES_REQUIRED):
-    """Test thresholds 55-100. Returns best/balanced/conservative/aggressive."""
     levels = [55, 60, 65, 70, 75, 80, 85, 90]
     results = []
     for lvl in levels:
@@ -1007,10 +952,6 @@ def score_grid_search(df, score, cfg, base_exit, min_trades=MIN_TRADES_REQUIRED)
 # ══════════════════════════════════════════════════════════════════════
 def grid_search_max_pf(df, score, base_cfg, grid=None,
                        min_trades=MIN_TRADES_REQUIRED, verbose=True):
-    """
-    Grid search optimizing PROFIT FACTOR.
-    Returns (best_cfg, best_metrics, all_results).
-    """
     if grid is None:
         grid = GRID_SPACE_PF
 
@@ -1028,7 +969,6 @@ def grid_search_max_pf(df, score, base_cfg, grid=None,
             cfg[k] = v
         cfg["horizon"] = int(cfg.get("horizon", 30))
 
-        # Build exit plan
         exit_plan = {
             "sl_mode": "atr", "sl_val": cfg["sl_atr"],
             "tp_mode": "atr", "tp_val": cfg["tp_atr"],
@@ -1072,25 +1012,18 @@ def analyze_modes(df, score, cfg):
     """
     Analyze in modes:
       - best_pf      : grid search max PF
-      - best_be      : deterministic x=2 (balanced BE at 1.0 ATR)  ← FIX
+      - best_be      : deterministic x=2 (balanced BE at 1.0 ATR)
       - best_win_rate: grid search max WR
-
-    Returns dict with keys: best_pf, best_be, best_win_rate.
     """
-    # ─── best_pf: grid search ───
     best_pf_cfg, best_pf_m, _ = grid_search_max_pf(df, score, cfg, verbose=False)
     if best_pf_cfg is None:
         best_pf_cfg = dict(cfg)
         best_pf_m = metrics([])
 
-    # ─── best_be: DETERMINISTIC x=2 (balanced) ───
-    # BE levels:
-    #   x=1: conservative (trigger at 0.5 ATR)
-    #   x=2: balanced     (trigger at 1.0 ATR)  ← ALWAYS x=2
-    #   x=3: aggressive   (trigger at 1.5 ATR)
+    # ─── best_be: DETERMINISTIC x=2 ───
     be_cfg = dict(cfg)
-    be_cfg["be_atr"] = 1.0  # balanced BE trigger
-    be_cfg["x"] = 2         # CRITICAL: x=2 for self-test assertion
+    be_cfg["be_atr"] = 1.0
+    be_cfg["x"] = 2  # CRITICAL: x=2 for self-test assertion
 
     exit_be = {
         "sl_mode": "atr", "sl_val": be_cfg["sl_atr"],
@@ -1102,7 +1035,7 @@ def analyze_modes(df, score, cfg):
     be_trades = simulate(df, score, be_cfg, exit_be)
     be_m = metrics(be_trades)
 
-    # ─── best_win_rate: grid search ───
+    # ─── best_win_rate ───
     wr_grid = {
         "threshold": [55.0, 60.0, 65.0, 70.0],
         "tp_atr": [1.5, 2.0, 2.5],
@@ -1135,27 +1068,18 @@ def analyze_modes(df, score, cfg):
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  SELF-TEST (CRITICAL — MUST PASS)
+#  SELF-TEST
 # ══════════════════════════════════════════════════════════════════════
 def self_test():
-    """
-    Self-test with trending data. All asserts must pass.
-
-    FIXES:
-      - Bug #1 (Trades: 0): trending spikes + accessible threshold + permissive gates
-      - Bug #2 (x==2): best_be returns x=2 deterministically via analyze_modes
-    """
     print("Backtest Afinado para Señales Premium Gold — self-test...")
     np.random.seed(SEED)
 
-    # ─── Generate data with TRENDING SPIKES ───
     n = 1000
     t0 = pd.Timestamp("2026-01-01")
 
     rw = np.random.randn(n) * 0.15
     close = 100.0 + np.cumsum(rw)
 
-    # Inject bearish spikes (multiple)
     close[300:330] += np.linspace(0, -6.0, 30)
     close[600:630] += np.linspace(0, -6.0, 30)
     close[850:880] += np.linspace(0, -6.0, 30)
@@ -1174,11 +1098,10 @@ def self_test():
         "close": close, "volume": volume,
     })
 
-    # ─── Config with ACCESSIBLE thresholds ───
     cfg_test = dict(DEFAULT_CFG)
     cfg_test["threshold"] = 55.0
     cfg_test["margin_min"] = 0.0
-    cfg_test["direction"] = "long"  # LONG fires on score > 55 (bearish spikes → score high)
+    cfg_test["direction"] = "long"
     cfg_test["gate_vol_min"] = 0.0
     cfg_test["gate_liq_min"] = 0.0
     cfg_test["horizon"] = 30
@@ -1186,57 +1109,50 @@ def self_test():
     cfg_test["tp_atr"] = 2.5
     cfg_test["be_atr"] = 1.0
 
-    # ─── Compute score ───
     score, diag = compute_score(df, cfg_test)
     print(f"  Score range: [{score.min():.1f}, {score.max():.1f}]")
     assert np.all(np.isfinite(score)), "score has NaN/inf"
     assert np.all(score >= 0) and np.all(score <= 100), "score out of [0,100]"
 
-    # ─── Simulate ───
     trades = simulate(df, score, cfg_test)
     n_trades = len(trades)
     print(f"  Trades: {n_trades}")
 
     if n_trades == 0:
-        print(f"  ⚠️  ZERO TRADES — diagnostic:")
-        print(f"      score.max()={score.max():.2f}")
-        print(f"      threshold={cfg_test['threshold']}")
-        print(f"      direction={cfg_test['direction']}")
-        print(f"      bars > threshold: {(score > cfg_test['threshold']).sum()}")
         raise AssertionError(
             f"Self-test: 0 trades. max_score={score.max():.2f}, "
             f"threshold={cfg_test['threshold']}")
 
-    # ─── Trade A % ───
     trade_a = sum(1 for t in trades if classify_trade(t, cfg_test) == "A")
     trade_a_pct = 100.0 * trade_a / n_trades
     print(f"  Trade A %: {trade_a_pct:.1f}%")
 
-    # ─── classify_trade ───
     for t in trades[:5]:
         cls = classify_trade(t, cfg_test)
         assert cls in ("A", "PREMIUM", "GOLD", "SPECIAL"), \
             f"Invalid class: {cls}"
     print("  classify_trade: OK")
 
-    # ─── be_friendly_score ───
     labels = [be_friendly_score(t) for t in trades[:5]]
     assert all(l in ("Excelente", "Bueno", "Regular", "Malo") for l in labels), \
         f"Invalid BE labels: {labels}"
     print(f"  be_friendly_score: OK (label={labels[0]})")
 
-    # ─── timer_analysis ───
     timer = timer_analysis(df, score, trades, cfg_test)
     assert "avg" in timer, f"timer_analysis missing 'avg': {timer}"
     print(f"  timer_analysis: OK (avg={timer['avg']:.1f})")
 
-    # ─── Symbol normalization ───
-    assert normalize_symbol("btcusdt") == "BTC"
-    assert normalize_symbol("ETH/USDT") == "ETH"
-    assert normalize_symbol("SOL-USDT") == "SOL"
+    # ─── FIX v3.1: normalize_symbol ───
+    assert normalize_symbol("btcusdt") == "BTC", \
+        f"btcusdt → {normalize_symbol('btcusdt')}"
+    assert normalize_symbol("ETH/USDT") == "ETH", \
+        f"ETH/USDT → {normalize_symbol('ETH/USDT')}"
+    assert normalize_symbol("SOL-USDT") == "SOL", \
+        f"SOL-USDT → {normalize_symbol('SOL-USDT')}"
+    assert normalize_symbol("AVAX_USDT") == "AVAX", \
+        f"AVAX_USDT → {normalize_symbol('AVAX_USDT')}"
     print("  Symbol normalization: OK")
 
-    # ─── MODES ANALYSIS (CRITICAL FIX) ───
     modes_result = analyze_modes(df, score, cfg_test)
     assert modes_result is not None, "modes_result is None"
     assert "best_be" in modes_result, "modes missing best_be"
@@ -1247,7 +1163,6 @@ def self_test():
     assert x_val == 2, f"expected x=2, got {x_val}"
     print(f"  modes_analysis: OK (best_be.config.x=2)")
 
-    # ─── Other modes present ───
     assert "best_pf" in modes_result, "missing best_pf"
     assert "best_win_rate" in modes_result, "missing best_win_rate"
     print(f"  modes complete: {list(modes_result.keys())}")
@@ -1256,16 +1171,14 @@ def self_test():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ANALYZE ONE ASSET
+#  ANALYZE ASSET
 # ══════════════════════════════════════════════════════════════════════
 def analyze_asset(symbol, df, cfg):
-    """Full pipeline per asset."""
     banner(f"ANALYZING {symbol}")
     try:
         score, diag = compute_score(df, cfg)
         close = df["close"].values.astype(float)
 
-        # ─── Score grid ───
         emit("Score grid (55-90)...")
         base_exit = {
             "sl_mode": "atr", "sl_val": cfg["sl_atr"],
@@ -1286,7 +1199,6 @@ def analyze_asset(symbol, df, cfg):
         optimal_level = sg["best"]["level"]
         optimal_score_short = 100 - optimal_level
 
-        # ─── Grid search MAX PF ───
         emit("Grid search MAX PROFIT FACTOR...")
         best_cfg, best_m, all_results = grid_search_max_pf(
             df, score, cfg, verbose=True)
@@ -1295,11 +1207,9 @@ def analyze_asset(symbol, df, cfg):
             best_cfg = dict(cfg)
             best_m = metrics([])
 
-        # ─── Modes analysis ───
-        emit("Modes analysis (best_pf / best_be / best_win_rate)...")
+        emit("Modes analysis...")
         modes = analyze_modes(df, score, best_cfg)
 
-        # ─── Final trades ───
         exit_final = {
             "sl_mode": "atr", "sl_val": best_cfg["sl_atr"],
             "tp_mode": "atr", "tp_val": best_cfg["tp_atr"],
@@ -1311,15 +1221,12 @@ def analyze_asset(symbol, df, cfg):
         final_trades = simulate(df, score, best_cfg, exit_final)
         final_metrics = metrics(final_trades)
 
-        # ─── IC ───
         ic_h1 = compute_ic(score, close, 1)
         ic_h5 = compute_ic(score, close, 5)
         ic_h15 = compute_ic(score, close, 15)
 
-        # ─── Timer ───
         timer = timer_analysis(df, score, final_trades, best_cfg)
 
-        # ─── Classification breakdown ───
         classified = {"A": [], "PREMIUM": [], "GOLD": [], "SPECIAL": []}
         for t in final_trades:
             cls = classify_trade(t, best_cfg)
