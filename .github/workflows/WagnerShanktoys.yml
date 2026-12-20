@@ -3,24 +3,23 @@
 # ══════════════════════════════════════════════════════════════════════════
 # Este ÚNICO archivo contiene:
 #   1) El workflow (on, jobs, steps)
-#   2) La configuración que consume WagnerShanktoys.py (sección EMBEBED CONFIG)
+#   2) La configuración que consume WagnerShanktoys.py (heredoc embebido)
 #
-# La config se materializa a /tmp/wagner_config.yml en runtime y se pasa
-# al Python con --config. No existe otro .yml en el repo.
+# La config se materializa a /tmp/wagner/config.yml en runtime y se pasa
+# al script con --config. No existe otro .yml en el repo.
 #
-# Para modificar parámetros de investigación (grid BE, TP, SL, trailing,
-# robustness, similarity weights): editar SOLO la sección
-# "Write WagnerShanktoys config" más abajo.
+# FIX v1.1:
+#   - Cache key sanitizada (sin comas → guiones). GH Actions prohíbe comas.
+#   - continue-on-error en cache (un fallo de cache nunca bloquea el job).
+#   - --days / --threshold / --coarse pasados correctamente al Python.
+#   - Sin eval; args armados con vars shell.
 # ══════════════════════════════════════════════════════════════════════════
 
 name: WagnerShanktoys Research
 
 on:
-  # ── Ejecución programada: diario 03:00 UTC ──
   schedule:
-    - cron: '0 3 * * *'
-
-  # ── Ejecución manual con parámetros ──
+    - cron: '0 3 * * *'          # diario 03:00 UTC
   workflow_dispatch:
     inputs:
       symbols:
@@ -28,15 +27,15 @@ on:
         required: false
         default: 'XRP,DOGE'
       days:
-        description: 'Días de histórico 1m (ej: 60)'
+        description: 'Días de histórico 1m'
         required: false
         default: '60'
       threshold:
-        description: 'Score threshold SHORT (ej: 20)'
+        description: 'Score threshold SHORT'
         required: false
         default: '20'
       coarse:
-        description: 'Usar grid coarse (más rápido, menor resolución)'
+        description: 'Usar grid coarse (rápido, menor resolución)'
         required: false
         type: boolean
         default: false
@@ -52,27 +51,27 @@ jobs:
       WAGNER_DAYS:      ${{ github.event.inputs.days      || '60' }}
       WAGNER_THRESHOLD: ${{ github.event.inputs.threshold || '20' }}
       WAGNER_COARSE:    ${{ github.event.inputs.coarse    || 'false' }}
+      PYTHONUNBUFFERED: '1'
 
     steps:
-      # ── 1. Checkout ──
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # ── 2. Python ──
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
-      # ── 3. Dependencias (inline, no requirements.txt) ──
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install numpy pandas pyyaml requests
+          python -c "import numpy, pandas, yaml, requests; \
+            print('deps OK:', numpy.__version__, pandas.__version__)"
 
       # ══════════════════════════════════════════════════════════════════
-      # EMBEDDED CONFIG — editar aquí los parámetros de investigación
+      # EMBEDDED CONFIG — editar SOLO aquí los parámetros de investigación
       # ══════════════════════════════════════════════════════════════════
       - name: Write WagnerShanktoys config
         run: |
@@ -145,44 +144,60 @@ jobs:
             save_trades: true
             save_grid: true
             save_report: true
+
+          runtime:
+            n_workers: 0
           CONFIG_EOF
           echo "── config materializada en /tmp/wagner/config.yml ──"
-          cat /tmp/wagner/config.yml
+          head -n 20 /tmp/wagner/config.yml
 
-      # ── 4. Cache de datos de mercado (evita re-descarga) ──
+      # ── Cache de datos de mercado (opcional, no bloquea el job) ──
       - name: Cache market data
         uses: actions/cache@v4
+        continue-on-error: true
         with:
           path: cache/
-          key: wagner-${{ env.WAGNER_SYMBOLS }}-${{ env.WAGNER_DAYS }}
+          key: wagner-${{ replace(env.WAGNER_SYMBOLS, ',', '-') }}-${{ env.WAGNER_DAYS }}
           restore-keys: |
             wagner-
 
-      # ── 5. Ejecutar backtester ──
+      # ── Ejecutar backtester ──
       - name: Run WagnerShanktoys backtester
         run: |
-          ARGS="--config /tmp/wagner/config.yml"
-          ARGS="$ARGS --symbols \"$WAGNER_SYMBOLS\""
-          ARGS="$ARGS --days $WAGNER_DAYS"
-          ARGS="$ARGS --threshold $WAGNER_THRESHOLD"
+          EXTRA_ARGS=""
           if [ "$WAGNER_COARSE" = "true" ]; then
-            ARGS="$ARGS --coarse"
+            EXTRA_ARGS="--coarse"
           fi
-          echo "▶ python WagnerShanktoys.py $ARGS"
-          eval python WagnerShanktoys.py $ARGS
+          echo "▶ python WagnerShanktoys.py --config /tmp/wagner/config.yml" \
+               "--symbols $WAGNER_SYMBOLS --days $WAGNER_DAYS" \
+               "--threshold $WAGNER_THRESHOLD $EXTRA_ARGS"
+          python WagnerShanktoys.py \
+            --config /tmp/wagner/config.yml \
+            --symbols "$WAGNER_SYMBOLS" \
+            --days "$WAGNER_DAYS" \
+            --threshold "$WAGNER_THRESHOLD" \
+            $EXTRA_ARGS
 
-      # ── 6. Mostrar resumen en el log ──
-      - name: Print master report to log
+      # ── Mostrar resumen en log de Actions ──
+      - name: Print key results to log
         if: always()
         run: |
+          echo "═══════════════════ MASTER REPORT ═══════════════════"
           if [ -f results/MASTER_REPORT.txt ]; then
-            echo "══════════════ MASTER REPORT ══════════════"
             cat results/MASTER_REPORT.txt
           else
-            echo "(no master report generated)"
+            echo "(no master report)"
           fi
+          echo ""
+          echo "═══════════════════ SUMMARIES ═══════════════════"
+          for f in results/summary_*.txt; do
+            if [ -f "$f" ]; then
+              echo "── $f ──"
+              cat "$f"
+            fi
+          done
 
-      # ── 7. Upload artifacts ──
+      # ── Upload artifacts ──
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
