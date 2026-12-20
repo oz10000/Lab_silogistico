@@ -8,11 +8,14 @@
 # La config se materializa a /tmp/wagner/config.yml en runtime y se pasa
 # al script con --config. No existe otro .yml en el repo.
 #
-# FIX v1.1:
-#   - Cache key sanitizada (sin comas → guiones). GH Actions prohíbe comas.
+# FIX v1.2:
+#   - Cache key sanitizada en paso shell (NO usa replace() en expresiones).
+#     GH Actions rechaza replace() en algunos entornos → se reemplaza por
+#     expansión de shell ${VAR//,/-} y GITHUB_OUTPUT.
 #   - continue-on-error en cache (un fallo de cache nunca bloquea el job).
 #   - --days / --threshold / --coarse pasados correctamente al Python.
 #   - Sin eval; args armados con vars shell.
+#   - Log de config materializada para verificación visual.
 # ══════════════════════════════════════════════════════════════════════════
 
 name: WagnerShanktoys Research
@@ -54,15 +57,18 @@ jobs:
       PYTHONUNBUFFERED: '1'
 
     steps:
+      # ── 1. Checkout ──
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # ── 2. Python ──
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
+      # ── 3. Dependencias (inline, sin requirements.txt) ──
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -149,7 +155,22 @@ jobs:
             n_workers: 0
           CONFIG_EOF
           echo "── config materializada en /tmp/wagner/config.yml ──"
-          head -n 20 /tmp/wagner/config.yml
+          head -n 25 /tmp/wagner/config.yml
+          echo "── (total $(wc -l < /tmp/wagner/config.yml) líneas) ──"
+
+      # ══════════════════════════════════════════════════════════════════
+      # Cache key sanitizada — construida en shell (NO usa replace()).
+      # GH Actions no reconoce replace() en todas las versiones/entornos.
+      # ${VAR//,/-} reemplaza comas por guiones: XRP,DOGE → XRP-DOGE
+      # ══════════════════════════════════════════════════════════════════
+      - name: Compute sanitized cache key
+        id: cache-key
+        run: |
+          SANITIZED_SYMBOLS="${WAGNER_SYMBOLS//,/-}"
+          SANITIZED_SYMBOLS="${SANITIZED_SYMBOLS//\//-}"
+          KEY="wagner-${SANITIZED_SYMBOLS}-${WAGNER_DAYS}"
+          echo "key=${KEY}" >> "$GITHUB_OUTPUT"
+          echo "Cache key: ${KEY}"
 
       # ── Cache de datos de mercado (opcional, no bloquea el job) ──
       - name: Cache market data
@@ -157,7 +178,7 @@ jobs:
         continue-on-error: true
         with:
           path: cache/
-          key: wagner-${{ replace(env.WAGNER_SYMBOLS, ',', '-') }}-${{ env.WAGNER_DAYS }}
+          key: ${{ steps.cache-key.outputs.key }}
           restore-keys: |
             wagner-
 
@@ -196,6 +217,9 @@ jobs:
               cat "$f"
             fi
           done
+          echo ""
+          echo "═══════════════════ RESULTS DIR ═══════════════════"
+          ls -la results/ || echo "(no results dir)"
 
       # ── Upload artifacts ──
       - name: Upload results
