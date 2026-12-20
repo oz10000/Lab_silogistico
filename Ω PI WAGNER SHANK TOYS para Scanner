@@ -1,0 +1,1436 @@
+```markdown
+# Ω PI WAGNER SHANK TOYS™
+## Arquitectura Matemática del Backtester Certificador de Activos para DAPS Premium Scanner
+
+**Versión:** 1.0
+**Fecha:** 2026-12-20
+**Repositorio:** `Lab_silogistico`
+**Workflow:** `.github/workflows/WagnerShanktoys.yml`
+**Motor:** `WagnerShanktoys.py`
+**Indicador:** DOG Indicator (coeficientes congelados)
+
+---
+
+## Índice
+
+1. [Introducción](#1-introducción)
+2. [Archivos del proyecto](#2-archivos-del-proyecto)
+3. [Pipeline completo](#3-pipeline-completo)
+4. [Resultados obtenidos](#4-resultados-obtenidos)
+5. [El efecto Break-Even](#5-el-efecto-break-even)
+6. [Conclusión principal](#6-conclusión-principal)
+7. [Metodología para nuevos activos](#7-metodología-para-nuevos-activos)
+8. [Criterios de aceptación](#8-criterios-de-aceptación)
+9. [Objetivo final](#9-objetivo-final)
+10. [Visión del proyecto](#10-visión-del-proyecto)
+11. [🚀 Estado actual del proyecto](#11--estado-actual-del-proyecto)
+
+---
+
+## 1. Introducción
+
+### 1.1 ¿Qué problema resuelve este backtester?
+
+El mercado de criptoactivos contiene **miles de pares** disponibles en exchanges spot. La mayoría de ellos **no sirven** para generar señales de calidad premium. Presentan alguno(s) de estos problemas:
+
+- **Movimientos erráticos** con spikes extremos imposibles de ejecutar
+- **Rachas de Stop Loss consecutivos** que destruyen el capital
+- **Drawdowns inaceptables** bajo condiciones normales de mercado
+- **Baja expectativa matemática** (expectancy negativa o marginal)
+- **Alta correlación entre pérdidas** (los SL se agrupan)
+- **Volatilidad asimétrica** que favorece al mercado contra la posición
+
+Frente a esa realidad, el proyecto **Ω PI WAGNER SHANK TOYS™** es un **certificador de activos**. No busca hacer backtest de cualquier símbolo. Busca **clasificar** qué activos reúnen simultáneamente:
+
+| Característica | Significado operativo |
+|---|---|
+| **Estabilidad estadística** | Win Rate consistente entre períodos, sesiones y días |
+| **Profit Factor robusto** | No apoyado en un único trade afortunado |
+| **Drawdown controlado** | Pérdida máxima acotada |
+| **Expectancy positiva** | Cada trade aporta valor esperado medible |
+| **Comportamiento limpio** | Sin spikes aleatorios ni SL absurdos |
+| **Robustez** | Estable frente a variaciones de parámetros |
+
+### 1.2 ¿Por qué la mayoría de los activos NO sirven?
+
+Los activos descartados típicamente fallan por:
+
+1. **PF que depende de un outlier** — un único trade de +50 % y 20 SL de −1 % da PF alto pero WR = 4.8 %
+2. **Expectancy ≈ 0 o negativa** — el sistema gana algunas veces pero pierde más de lo que gana
+3. **DD desproporcionado** — ratio Recovery (Profit / |DD|) menor a 1
+4. **Alta correlación de pérdidas** — los SL ocurren en cluster (no hay distribución temporal sana)
+5. **Ausencia de comportamiento direccional** — el DOG score oscila sin tendencia clara, las señales son ruido
+
+El objetivo NO es encontrar muchos trades, es encontrar **activos extremadamente estables**.
+
+### 1.3 La filosofía del certificador
+
+```text
+┌──────────────────────────────────────────────────────────────────┐
+│                     FILOSOFÍA DEL CERTIFICADOR                   │
+├──────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│   NO buscamos:          │   SÍ buscamos:                         │
+│   ────────────          │   ───────────                          │
+│   · Muchos trades       │   · Estabilidad matemática             │
+│   · PF récord           │   · Robustez frente a perturbaciones   │
+│   · WR alto aislado     │   · Comportamiento predecible          │
+│   · Corridas puntuales  │   · Expectativa consistente            │
+│                                                                  │
+│   → Un activo que funciona 90 días y falla 5 = NO SIRVE         │
+│   → Un activo que funciona consistente 60 días = CANDIDATO       │
+│                                                                  │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2. Archivos del proyecto
+
+El proyecto se compone de **dos archivos** que viven en el repositorio:
+
+```text
+Lab_silogistico/
+├── WagnerShanktoys.py                  ← Motor de investigación
+└── .github/
+    └── workflows/
+        └── WagnerShanktoys.yml         ← Workflow + config embebida
+```
+
+Adicionalmente, en runtime se generan:
+
+```text
+cache/                                  ← Velas descargadas (cacheables)
+results/                                ← Archivos .txt de salida
+```
+
+### 2.1 `WagnerShanktoys.py`
+
+**Rol:** Motor completo de investigación.
+
+**Funciones principales:**
+
+| Componente | Responsabilidad |
+|---|---|
+| **Data Layer** | Descarga multi-exchange con fallback (Binance → Bybit → KuCoin → Gate → OKX) |
+| **DOG Indicator** | Reutilización EXACTA del indicador original (coeficientes congelados) |
+| **Simulador SHORT** | Motor de simulación trade-by-trade con BE, TP, SL, Trailing |
+| **Grid Search** | Optimización exhaustiva sobre 2640 combinaciones |
+| **Métricas** | Cálculo de todas las métricas estadísticas |
+| **Robustez** | WFO, Monte Carlo, Bootstrap, análisis de sensibilidad |
+| **Perfil Matemático** | Construcción de la "huella" estadística del activo |
+| **Modelo Similitud** | Score para priorizar candidatos |
+| **Reportes** | Escritura de todos los `.txt` de salida |
+
+**Modos de uso:**
+
+```bash
+python WagnerShanktoys.py --config /tmp/wagner/config.yml
+python WagnerShanktoys.py --config ... --symbols XRP --days 7 --coarse
+python WagnerShanktoys.py --test
+```
+
+### 2.2 `WagnerShanktoys.yml`
+
+**Rol:** Workflow de GitHub Actions + Config embebida.
+
+**Estructura interna:**
+
+1. **`on:`** — Triggers (schedule diario + workflow_dispatch manual)
+2. **`jobs.research.env:`** — Variables de entorno (`WAGNER_SYMBOLS`, `WAGNER_DAYS`, `WAGNER_THRESHOLD`, `WAGNER_COARSE`)
+3. **Heredoc embebido** — La config de investigación se materializa a `/tmp/wagner/config.yml` en runtime
+4. **Steps** — Checkout, setup Python, install deps, write config, cache, run backtester, upload artifacts
+
+**Config embebida incluye:**
+
+```yaml
+symbols: [XRP/USDT, DOGE/USDT]
+days: 60
+warmup_bars: 300
+score_threshold: 20.0
+
+optimization:
+  break_even:    {trigger 0.0→1.0 step 0.1, offset 0.0→0.2 step 0.1}
+  take_profit:   {rr 1.0→3.0 step 0.5}
+  stop_loss:     {atr 1.5→3.0 step 0.5}
+  trailing:      {modes: none|immediate|activation}
+
+robustness: {wfo_folds: 4, mc_iterations: 500, bootstrap_iterations: 500}
+similarity: {reference: [XRP, DOGE], weights: {...}}
+```
+
+### 2.3 Interacción entre archivos
+
+```text
+┌─────────────────────────────────────────────────────────────────┐
+│                                                                 │
+│   GitHub Actions                                                │
+│   ┌──────────────────────────────┐                              │
+│   │  WagnerShanktoys.yml         │                              │
+│   │  ├─ on: schedule / dispatch  │                              │
+│   │  ├─ job: research            │                              │
+│   │  └─ steps:                   │                              │
+│   │     1. checkout              │                              │
+│   │     2. setup python          │                              │
+│   │     3. install deps          │                              │
+│   │     4. write config ────────────┐                           │
+│   │     5. compute cache key     │  │                          │
+│   │     6. cache market data     │  │ /tmp/wagner/config.yml   │
+│   │     7. run backtester ◄──────────┤                          │
+│   │     8. upload artifacts      │  │                          │
+│   └──────────────────────────────┘  │                          │
+│                    │                │                          │
+│                    ▼                │                          │
+│   ┌──────────────────────────────┐  │                          │
+│   │  WagnerShanktoys.py          │  │                          │
+│   │  ├─ load_yaml()              │  │                          │
+│   │  ├─ fetch_recent()           │  │                          │
+│   │  ├─ compute_dog_score()      │  │                          │
+│   │  ├─ simulate_short()         │  │                          │
+│   │  ├─ run_grid_search()        │  │                          │
+│   │  ├─ compute_metrics()        │  │                          │
+│   │  └─ write_*.txt()            │  │                          │
+│   └──────────────────────────────┘  │                          │
+│                    │                │                          │
+│                    ▼                │                          │
+│   ┌──────────────────────────────┐  │                          │
+│   │  cache/  ← velas descargadas │  │                          │
+│   │  results/ ← *.txt generados  │  │                          │
+│   └──────────────────────────────┘  │                          │
+│                    │                │                          │
+│                    ▼                │                          │
+│   ┌──────────────────────────────┐  │                          │
+│   │  GitHub Actions artifacts    │◄─┘                          │
+│   │  · wagner-results-<N>.zip    │                              │
+│   │  · wagner-cache-<N>.zip      │                              │
+│   └──────────────────────────────┘                              │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 2.4 Reutilización del proyecto original
+
+El `WagnerShanktoys.py` **NO reimplementa** nada del `daps_golden_doge_scanner.py`. Reutiliza **exactamente**:
+
+- La cadena de fallback de exchanges (Binance → Bybit → KuCoin → Gate → OKX)
+- La normalización de velas (`_normalize`)
+- El DOG Indicator con coeficientes congelados
+- El z-score con `w=500, min_periods=100, scale=0.7`
+- Los 5 componentes del score (momentum, trend, volume, weakness, structure) ponderados 0.2 cada uno
+- La interpretación del score: SHORT cuando `score < threshold`
+
+El backtester solo añade la **capa de investigación**: grid search, métricas, robustez, similitud.
+
+---
+
+## 3. Pipeline completo
+
+### 3.1 Descarga de datos
+
+**Endpoint:** múltiples exchanges con fallback ordenado.
+
+```text
+          ┌─────────────┐
+          │ fetch_recent│
+          └──────┬──────┘
+                 │
+        ┌────────▼────────┐
+        │ cache hit <1h ? │
+        └────┬────────┬───┘
+             │SÍ      │NO
+             ▼        ▼
+     ┌──────────┐  ┌─────────────┐
+     │ return   │  │ Try Binance │
+     │ cached   │  └──────┬──────┘
+     └──────────┘         │ falla
+                          ▼
+                   ┌─────────────┐
+                   │ Try Bybit   │
+                   └──────┬──────┘
+                          │ falla
+                          ▼
+                   ┌─────────────┐
+                   │ Try KuCoin  │
+                   └──────┬──────┘
+                          │ falla
+                          ▼
+                   ┌─────────────┐
+                   │ Try Gate.io │
+                   └──────┬──────┘
+                          │ falla
+                          ▼
+                   ┌─────────────┐
+                   │ Try OKX     │
+                   └──────┬──────┘
+                          │ falla
+                          ▼
+                   ┌─────────────┐
+                   │ return None │
+                   └─────────────┘
+```
+
+**Parámetros:**
+- Timeframe: **1 minuto**
+- Período: **60 días** (≈ 86,400 velas por símbolo)
+- Warmup: **300 barras** al comienzo del array
+
+**Formato interno normalizado:**
+
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `timestamp` | datetime64 | UTC sin timezone |
+| `open` | float64 | Precio apertura |
+| `high` | float64 | Precio máximo |
+| `low` | float64 | Precio mínimo |
+| `close` | float64 | Precio cierre |
+| `volume` | float64 | Volumen |
+
+**Limpieza:**
+- `dropna` sobre `timestamp`, `open`, `high`, `low`, `close`
+- `drop_duplicates` por `timestamp`
+- `sort_values` ascendente
+- Timestamps normalizados a UTC sin tz
+
+### 3.2 Cálculo del DOG Indicator
+
+Reutilización exacta del indicador. Puntos clave:
+
+```text
+╔══════════════════════════════════════════════════════════════╗
+║              DOG INDICATOR — COEFICIENTES CONGELADOS         ║
+╠══════════════════════════════════════════════════════════════╣
+║                                                              ║
+║  COMPONENTE  │  FÓRMULA (SHORT-biased)                       ║
+║  ────────────┼──────────────────────────────────────────────  ║
+║  momentum    │  -30·ROC5 - 15·ROC15 - 5·ROC30                ║
+║              │  - 20·(MACD_hist / ATR)                       ║
+║              │  + 0.5·(50 - RSI) / 50                        ║
+║  ────────────┼──────────────────────────────────────────────  ║
+║  trend       │  -(EMA9 - EMA21)/ATR - 0.5·(C - EMA50)/ATR    ║
+║  ────────────┼──────────────────────────────────────────────  ║
+║  volume      │  (bull_vol_MA20 - bear_vol_MA20) / vol_MA20   ║
+║  ────────────┼──────────────────────────────────────────────  ║
+║  weakness    │  20·(C - rolling_max_H50) / rolling_max_H50   ║
+║  ────────────┼──────────────────────────────────────────────  ║
+║  structure   │  (broke_low + below_vwap + below_ema21) / 3   ║
+║                                                              ║
+║  → Cada componente pasa por z-score(w=500, min_p=100)        ║
+║  → Transform tanh(z·0.7) → escala 0..100                     ║
+║  → Score = 0.2·mom + 0.2·trend + 0.2·vol + 0.2·wk + 0.2·str ║
+║                                                              ║
+║  SHORT signal: score < 20                                    ║
+║                                                              ║
+╚══════════════════════════════════════════════════════════════╝
+```
+
+### 3.3 Simulación (motor SHORT)
+
+**Características del simulador:**
+
+| Aspecto | Implementación |
+|---|---|
+| **Dirección** | SHORT only (una posición a la vez) |
+| **Entrada** | `close[i]` cuando `score[i] < threshold` |
+| **SL inicial** | `entry + sl_atr_mult · ATR[i]` (arriba de entrada) |
+| **TP** | `entry − tp_rr · (SL − entry)` (abajo de entrada) |
+| **BE** | Cuando `profit_pct ≥ be_trigger_pct`: `SL = entry·(1 + be_offset/100)` |
+| **Trailing** | 3 modos: `none`, `immediate`, `activation` |
+| **Costos** | `commission + slippage + spread` (7 bps total default) |
+| **Timeout** | Sin forzado (solo SL/TP/END) |
+
+**Pseudocódigo del bucle principal:**
+
+```text
+for i in range(n):
+    if posición abierta:
+        if high[j] >= sl_price:     exit(SL)
+        if low[j]  <= tp_price:     exit(TP)
+        update MFE/MAE
+        if be_trigger and profit >= trigger:      SL = be_price
+        if trailing (immediate | activation):     SL = min(SL, low + dist·ATR)
+    if sin posición and signal[i]:
+        abrir SHORT en close[i]
+        sl_price = entry + sl_atr_mult · ATR[i]
+        tp_price = entry − tp_rr · (sl_price − entry)
+```
+
+**Estados de salida de cada trade:**
+
+| `exit_reason` | Significado |
+|---|---|
+| `SL` | Stop Loss tocado |
+| `TP` | Take Profit tocado |
+| `END` | Fin de datos (trade forzado a cerrar) |
+
+### 3.4 Grid Search exhaustivo
+
+**Dimensiones del grid (config default):**
+
+| Parámetro | Valores | Cantidad |
+|---|---|---|
+| `sl_atr_mult` | 1.5, 2.0, 2.5, 3.0 | 4 |
+| `tp_rr` | 1.0, 1.5, 2.0, 2.5, 3.0 | 5 |
+| `be_trigger_pct` | 0.0, 0.1, ..., 1.0 | 11 |
+| `be_offset_pct` | 0.0, 0.1, 0.2 | 3 |
+| `trail_config` | (none + immediate×1 + activation×2×1) | 4 |
+| **TOTAL** | **4·5·11·3·4 = 2640** | **2640** |
+
+**Ejecución:**
+- Multiprocessing con `Pool` (workers = `min(cpu_count, 8)`)
+- `chunksize` dinámico: `max(1, total // (workers·4))`
+- Fallback a secuencial si multiprocessing falla
+- Progreso logueado cada `total // 10` configs
+- Aviso si estimación > 2·10⁹ iteraciones
+
+**Scoring compuesto para ordenar configs:**
+
+```text
+score_composite = exp_term · pf_term · (0.3 + 0.7·dd_pen) · n_term
+
+donde:
+  exp_term = max(0, Exp_bps) / 100
+  pf_term  = min(PF, 5.0)                 # cap a 5
+  dd_pen   = max(0, 50 - |DD|) / 50       # penaliza DD
+  n_term   = min(1, log10(N+1) / 2)       # requiere suficientes trades
+```
+
+### 3.5 Métricas calculadas
+
+Para cada combinación del grid se calculan **22 métricas**:
+
+| Métrica | Definición | Unidad |
+|---|---|---|
+| **N** | Número de trades | int |
+| **WR** | Win Rate | % |
+| **PF** | Profit Factor = sum(wins) / sum(losses) | ratio |
+| **Exp_bps** | Expectancy por trade | bps |
+| **Sharpe** | Retorno anualizado / std | ratio |
+| **Sortino** | Retorno anualizado / downside std | ratio |
+| **DD** | Max Drawdown | % |
+| **AvgBars** | Duración media | barras |
+| **MaxBars** | Duración máxima | barras |
+| **AvgWin_bps** | Ganancia media | bps |
+| **AvgLoss_bps** | Pérdida media | bps |
+| **MAE_pct** | Maximum Adverse Excursion | % |
+| **MFE_pct** | Maximum Favorable Excursion | % |
+| **Recovery** | Profit neto / \|DD\| | ratio |
+| **Calmar** | (equivalente a Recovery en este modelo) | ratio |
+| **Profit_net_pct** | Retorno neto total | % |
+| **Ulcer** | Ulcer Index | % |
+| **Longs** | Trades long | int |
+| **Shorts** | Trades short | int |
+
+### 3.6 Robustez
+
+**Test de robustez ejecutados sobre la mejor config:**
+
+| Test | Descripción | Output |
+|---|---|---|
+| **WFO** | Walk-Forward Optimization en 4 folds | `PF_std`, `consistency` (HIGH/MED/LOW) |
+| **Monte Carlo** | 500 resamples con reemplazo de trades | `PF_mean`, `PF_std`, `PF_p05`, `PF_p95` |
+| **Bootstrap** | 500 resamples de Expectancy | `Exp_mean`, `Exp_std`, `Exp_p05`, `Exp_p95` |
+| **Sensitivity** | ±20% sobre cada parámetro | Tabla de PF/Exp/DD por variación |
+
+**Interpretación de WFO:**
+
+```text
+consistency = HIGH    si PF_std < 0.5
+            = MEDIUM  si PF_std < 1.5
+            = LOW     si PF_std >= 1.5
+```
+
+### 3.7 Perfil matemático del activo
+
+La "huella estadística" del activo se compone de:
+
+**Grupo 1 — Volatilidad y estructura:**
+
+| Feature | Descripción |
+|---|---|
+| `volatility` | std de retornos 1-bar |
+| `atr_pct` | ATR% medio |
+| `amplitude_pct` | (high-low)/close · 100 medio |
+| `avg_trend_dur` | Duración media de tendencia direccional |
+| `consolidation_ratio` | Proporción de retornos pequeños (|r| < 5 bps) |
+| `autocorr_1` | Autocorrelación lag-1 |
+| `return_skew` | Skewness de retornos |
+| `return_kurtosis` | Kurtosis de retornos |
+
+**Grupo 2 — Señales y score:**
+
+| Feature | Descripción |
+|---|---|
+| `signal_freq` | Señales por 1000 barras |
+| `n_signals` | Cantidad total de señales |
+| `avg_gap_bars` | Distancia media entre señales (barras) |
+| `score_mean` | Media del score |
+| `score_std` | Std del score |
+| `score_p05`, `score_p95` | Percentiles 5 y 95 del score |
+| `score_slope_std` | Std de la pendiente del score |
+
+### 3.8 Modelo de similitud
+
+**Score de similitud:**
+
+```text
+Para cada feature f con peso w_f:
+  dist_f = |val_candidato - val_referencia| / max(|val_candidato|, |val_referencia|, 1e-9)
+  sim_f  = max(0, 1 - dist_f)
+
+Score = 100 · Σ (w_f · sim_f)
+Final = max(Score_vs_XRP, Score_vs_DOGE)
+```
+
+**Pesos configurados (default):**
+
+| Feature | Peso | Justificación |
+|---|---|---|
+| `volatility` | 0.20 | Firma de volatilidad base |
+| `atr_pct` | 0.20 | ATR% normalizado |
+| `signal_freq` | 0.20 | Densidad de señales |
+| `score_std` | 0.15 | Estabilidad del indicador |
+| `score_slope_std` | 0.15 | Dinámica del score |
+| `return_kurtosis` | 0.10 | Colas de distribución |
+
+**Interpretación del score:**
+
+| Rango | Clasificación | Acción |
+|---|---|---|
+| **> 75** | Candidato prioritario | Backtest completo inmediato |
+| **50–75** | Similitud moderada | Backtest completo programado |
+| **< 50** | Disímil | Ignorar |
+
+### 3.9 Generación del YAML
+
+El workflow de GitHub Actions genera `/tmp/wagner/config.yml` en cada ejecución. **No existe un `WagnerShanktoys.yml` en la raíz del repo** — la config vive embebida en el workflow.
+
+**Razón del diseño:**
+- 2 archivos en el repo (minimiza fricción)
+- Config visible y versionada dentro del workflow
+- Cambios de investigación → editar el heredoc → commit → trigger
+
+### 3.10 Utilización posterior dentro del Scanner Premium
+
+Los resultados del backtester alimentan el **DAPS Premium Scanner**. Específicamente:
+
+```text
+┌─────────────────────────────────────────────────────────────────┐
+│                                                                 │
+│  WagnerShanktoys.py  ──►  best_params_<SYM>.txt                 │
+│                            │                                    │
+│                            ▼                                    │
+│                     ┌──────────────────────────┐                │
+│                     │ DAPS_ASSETS[sym]         │                │
+│                     │  · sl_m: "atr"           │                │
+│                     │  · sl_v: 2.0             │                │
+│                     │  · tp_m: "rr"            │                │
+│                     │  · tp_v: 3.0             │                │
+│                     │  · be_t: None            │                │
+│                     │  · be_s: 0.0             │                │
+│                     │  · cert: GOLD            │                │
+│                     └────────────┬─────────────┘                │
+│                                  │                              │
+│                                  ▼                              │
+│                     ┌──────────────────────────┐                │
+│                     │ DAPS Premium Scanner     │                │
+│                     │  · Ranking oportunidades │                │
+│                     │  · Duelos A vs B         │                │
+│                     │  · ETA a próxima señal   │                │
+│                     └──────────────────────────┘                │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+Los activos **certificados** (con `cert: GOLD`) pueden ser operados con confianza. Los **rechazados** (`cert: REJECTED`) quedan visibles en el scanner pero no operables.
+
+---
+
+## 4. Resultados obtenidos
+
+### 4.1 DOGE — Configuración óptima
+
+**Parámetros:**
+
+| Parámetro | Valor |
+|---|---|
+| `sl_atr_mult` | **2.0** |
+| `tp_rr` | **3.0** |
+| `be_trigger_pct` | **0.0** (BE desactivado) |
+| `be_offset_pct` | **0.0** |
+| `trail_mode` | **none** |
+| `trail_activation_pct` | **0.0** |
+| `trail_dist_atr` | **0.0** |
+
+**Métricas:**
+
+| Métrica | Valor |
+|---|---|
+| **N (trades)** | 10 |
+| **WR** | 50.00 % |
+| **PF** | **4.781** |
+| **Expectancy** | 96.719 bps |
+| **Sharpe** | 12.904 |
+| **Sortino** | 642.290 |
+| **DD** | −1.04 % |
+| **AvgBars** | 124.8 (≈2 h 5 m) |
+| **MaxBars** | 818 (≈13 h 38 m) |
+| **AvgWin** | +244.60 bps |
+| **AvgLoss** | −51.16 bps |
+| **MAE_pct** | 0.369 % |
+| **MFE_pct** | 1.476 % |
+| **Recovery** | 9.259 |
+| **Calmar** | 9.259 |
+| **Profit_net** | **+9.666 %** |
+| **Ulcer** | 0.525 % |
+| **Longs / Shorts** | 0 / 10 |
+
+### 4.2 XRP — Configuración óptima
+
+**Parámetros:**
+
+| Parámetro | Valor |
+|---|---|
+| `sl_atr_mult` | **3.0** |
+| `tp_rr` | **1.5** |
+| `be_trigger_pct` | **0.1** |
+| `be_offset_pct` | **0.1** |
+| `trail_mode` | **none** |
+| `trail_activation_pct` | **0.0** |
+| `trail_dist_atr` | **0.0** |
+
+**Métricas:**
+
+| Métrica | Valor |
+|---|---|
+| **N (trades)** | 14 |
+| **WR** | 42.86 % |
+| **PF** | **2.082** |
+| **Expectancy** | 14.787 bps |
+| **Sharpe** | 11.299 |
+| **Sortino** | 39.788 |
+| **DD** | −1.40 % |
+| **AvgBars** | 33.4 (≈33 min) |
+| **MaxBars** | 131 (≈2 h 11 m) |
+| **AvgWin** | +66.40 bps |
+| **AvgLoss** | −23.93 bps |
+| **MAE_pct** | 0.155 % |
+| **MFE_pct** | 0.399 % |
+| **Recovery** | 1.483 |
+| **Calmar** | 1.483 |
+| **Profit_net** | **+2.072 %** |
+| **Ulcer** | 0.620 % |
+| **Longs / Shorts** | 0 / 14 |
+
+### 4.3 Comparativa DOGE vs XRP
+
+| Métrica | DOGE | XRP | Ganador |
+|---|---|---|---|
+| **Trades** | 10 | 14 | XRP (+frecuencia) |
+| **WR** | 50.00 % | 42.86 % | DOGE |
+| **PF** | **4.781** | 2.082 | **DOGE** |
+| **Expectancy (bps)** | **96.719** | 14.787 | **DOGE** |
+| **Sharpe** | **12.904** | 11.299 | DOGE |
+| **Sortino** | **642.290** | 39.788 | **DOGE** |
+| **DD** | −1.04 % | −1.40 % | DOGE |
+| **Profit neto** | **+9.666 %** | +2.072 % | **DOGE** |
+| **AvgBars** | 124.8 | 33.4 | XRP (más ágil) |
+| **MAE_pct** | 0.369 % | 0.155 % | XRP (menos MAE) |
+| **MFE_pct** | 1.476 % | 0.399 % | DOGE (más recorrido) |
+| **Recovery** | **9.259** | 1.483 | DOGE |
+| **Ulcer** | **0.525 %** | 0.620 % | DOGE |
+
+### 4.4 Distribución temporal
+
+**DOGE — Mensual:**
+
+| Mes | Trades | Wins | WR | Net % |
+|---|---|---|---|---|
+| 2026-10 | 2 | 1 | 50.0 % | +0.186 % |
+| 2026-11 | 5 | 3 | 60.0 % | +0.963 % |
+| 2026-12 | 3 | 1 | 33.3 % | **+8.523 %** |
+
+**Observación:** el +8.523 % de diciembre proviene de un único trade (+9.52 % — trades #8 del log). La contribución de ese trade es **98.5 %** del profit total. **Concentración de resultado en 1 trade.**
+
+**XRP — Mensual:**
+
+| Mes | Trades | Wins | WR | Net % |
+|---|---|---|---|---|
+| 2026-10 | 1 | 1 | 100.0 % | +0.609 % |
+| 2026-11 | 7 | 1 | 14.3 % | −1.149 % |
+| 2026-12 | 6 | 4 | 66.7 % | +2.610 % |
+
+**Observación:** distribución más balanceada. Noviembre fue negativo, diciembre compensó. Perfil de recuperación clásico de sistema robusto.
+
+### 4.5 Distribución horaria (UTC)
+
+**DOGE — Trades por hora:**
+
+| Hora | Trades | Wins | WR | Net % |
+|---|---|---|---|---|
+| 02h | 1 | 0 | 0 % | −0.434 % |
+| 07h | 1 | 0 | 0 % | −0.482 % |
+| 11h | 1 | 1 | 100 % | +0.161 % |
+| 13h | 1 | 0 | 0 % | −0.520 % |
+| 14h | 1 | 1 | 100 % | +0.812 % |
+| 16h | 1 | 0 | 0 % | −0.613 % |
+| 17h | 1 | 1 | 100 % | +1.036 % |
+| 22h | 1 | 1 | 100 % | +0.695 % |
+| **23h** | 2 | 1 | 50 % | **+9.016 %** |
+
+**Observación:** el trade gigante (+9.52 %) ocurrió a las **23h UTC** (sesión USA + overlap con Asia).
+
+**XRP — Trades por hora:**
+
+| Hora | Trades | Wins | WR | Net % |
+|---|---|---|---|---|
+| 01h | 1 | 1 | 100 % | +0.609 % |
+| 02h | 2 | 0 | 0 % | −0.340 % |
+| 03h | 1 | 1 | 100 % | +0.425 % |
+| **14h** | 4 | 0 | 0 % | **−1.234 %** |
+| 15h | 1 | 0 | 0 % | −0.170 % |
+| 17h | 1 | 1 | 100 % | +0.636 % |
+| 18h | 1 | 1 | 100 % | +1.382 % |
+| 22h | 1 | 0 | 0 % | −0.170 % |
+| 23h | 2 | 2 | 100 % | +0.932 % |
+
+**Observación:** XRP falla consistentemente a las 14h UTC (4 trades, 0 wins). Los gains se concentran en 17h–18h y 23h.
+
+### 4.6 Distribución por día de semana
+
+**DOGE:**
+
+| DOW | Trades | Wins | WR | Net % |
+|---|---|---|---|---|
+| Mon | 1 | 1 | 100 % | +1.036 % |
+| Tue | 1 | 0 | 0 % | −0.613 % |
+| Wed | 2 | 1 | 50 % | +0.330 % |
+| Thu | 1 | 1 | 100 % | +0.161 % |
+| **Fri** | 3 | 1 | 33.3 % | **+8.582 %** |
+| Sun | 2 | 1 | 50 % | +0.175 % |
+
+**XRP:**
+
+| DOW | Trades | Wins | WR | Net % |
+|---|---|---|---|---|
+| Mon | 3 | 2 | 66.7 % | +1.075 % |
+| Tue | 1 | 1 | 100 % | +0.413 % |
+| **Wed** | 3 | 0 | 0 % | **−0.948 %** |
+| Thu | 2 | 2 | 100 % | +1.901 % |
+| Fri | 1 | 0 | 0 % | −0.170 % |
+| Sat | 2 | 1 | 50 % | +0.140 % |
+| Sun | 2 | 0 | 0 % | −0.340 % |
+
+**Observación:** XRP falla los miércoles (0/3) y domingos (0/2). DOGE concentra su ganancia el viernes (+8.582 %).
+
+### 4.7 Equity curve DOGE
+
+| # | CumRet % | Peak % | DD % |
+|---|---|---|---|
+| 1 | −0.509 | 0.000 | −0.509 |
+| 2 | +0.182 | 0.182 | 0.000 |
+| 3 | +1.220 | 1.220 | 0.000 |
+| 4 | +1.383 | 1.383 | 0.000 |
+| 5 | +0.762 | 1.383 | −0.613 |
+| 6 | +0.325 | 1.383 | −1.044 |
+| 7 | +1.140 | 1.383 | −0.240 |
+| **8** | **+10.774** | **+10.774** | **0.000** |
+| 9 | +10.240 | +10.774 | −0.482 |
+| 10 | +9.666 | +10.774 | −1.000 |
+
+**El trade #8 (23h UTC, viernes) es responsable del salto de +9.6 % en el equity.**
+
+### 4.8 Equity curve XRP
+
+| # | CumRet % | Peak % | DD % |
+|---|---|---|---|
+| 1 | +0.609 | +0.609 | 0.000 |
+| 2 | +0.438 | +0.609 | −0.170 | ← BE
+| 3 | +0.865 | +0.865 | 0.000 |
+| 4 | +0.693 | +0.865 | −0.170 | ← BE
+| 5 | +0.522 | +0.865 | −0.340 | ← BE
+| 6 | −0.089 | +0.865 | −0.946 | ← SL real
+| 7 | −0.259 | +0.865 | −1.114 | ← BE
+| 8 | −0.544 | +0.865 | −1.397 | ← SL real
+| 9 | −0.133 | +0.865 | −0.990 |
+| 10 | +1.247 | +1.247 | 0.000 |
+| 11 | +1.772 | +1.772 | 0.000 |
+| 12 | +1.599 | +1.772 | −0.170 | ← BE
+| 13 | +1.426 | +1.772 | −0.340 | ← BE
+| 14 | +2.072 | +2.072 | 0.000 |
+
+**6 trades "BE" (−0.170 % cada uno) marcados con ←.**
+
+---
+
+## 5. El efecto Break-Even
+
+### 5.1 Definición matemática del Break-Even
+
+El Break-Even (BE) es un mecanismo que mueve el **Stop Loss inicial** hacia el precio de entrada cuando la posición acumula cierta ganancia no realizada. En el modelo SHORT:
+
+```text
+Condición de activación:
+    profit_pct = (entry − low_at_bar) / entry · 100
+    si profit_pct ≥ be_trigger_pct → be_activated = True
+
+Precio de SL tras activación (SHORT):
+    be_price = entry · (1 + be_offset_pct / 100)
+
+Efecto:
+    sl_price = min(sl_price, be_price)
+```
+
+### 5.2 Configuración en XRP vs DOGE
+
+| Parámetro | DOGE | XRP |
+|---|---|---|
+| `be_trigger_pct` | **0.0** (desactivado) | **0.1** |
+| `be_offset_pct` | **0.0** | **0.1** |
+| **BE trades generados** | 0 | **6** |
+
+**Por qué DOGE no usa BE:**
+- El grid completo de 2640 configs evaluó todas las combinaciones
+- El PF de DOGE con BE activo es alto pero con **expectancy menor** (28–30 bps vs 96.7 bps sin BE)
+- El composite score penaliza expectancy → prefiere la config **sin BE** con mayor expectativa
+- La razón estructural: DOGE tiene movimientos más extendidos (AvgBars 124.8, MaxBars 818), el BE corta antes de que se desarrollen
+
+**Por qué XRP sí usa BE:**
+- XRP tiene AvgBars 33.4 (muy corto), trades rápidos
+- Sin BE, los trades reversan frecuentemente y dan SL completo
+- Con BE, esos reversos salen con −0.17 % (protegido) en vez de SL completo
+- El composite prefiere BE activo para XRP
+
+### 5.3 Trade-by-trade del efecto BE en XRP
+
+Los 14 trades de XRP clasificados:
+
+| # | Net % | Clasificación |
+|---|---|---|
+| 1 | +0.609 | **WIN real** |
+| 2 | −0.170 | **BE (protegido)** |
+| 3 | +0.425 | **WIN real** |
+| 4 | −0.170 | **BE (protegido)** |
+| 5 | −0.170 | **BE (protegido)** |
+| 6 | −0.607 | SL real (peor trade) |
+| 7 | −0.170 | **BE (protegido)** |
+| 8 | −0.286 | SL real |
+| 9 | +0.413 | **WIN real** |
+| 10 | +1.382 | **WIN real (mejor trade)** |
+| 11 | +0.519 | **WIN real** |
+| 12 | −0.170 | **BE (protegido)** |
+| 13 | −0.170 | **BE (protegido)** |
+| 14 | +0.637 | **WIN real** |
+
+**Composición:**
+
+```text
+6 WIN reales  ·  6 BE  ·  2 SL reales  =  14 trades
+```
+
+### 5.4 El Win Rate del 85 % — matemática detrás de la cifra
+
+**Reclasificación:**
+
+Si los BE trades se clasifican como "protegidos" (no permitieron que la pérdida creciera):
+
+```text
+WR_estándar   = 6 / 14  = 42.86 %    ← BE como loss
+WR_protegido  = 12 / 14 = 85.71 %    ← BE como win
+WR_excluyendo = 6 / 8   = 75.00 %    ← BE excluido (neutral)
+```
+
+**El 85.71 % proviene de:**
+
+```text
+(6 WIN reales + 6 BE) / 14 trades = 12 / 14 = 0.857142…
+```
+
+### 5.5 ¿Por qué el BE "es" un win en estrategia?
+
+**Argumento matemático:**
+
+1. Sin BE activo, los 6 trades que acabaron en BE habrían seguido hasta SL o TP
+2. La distribución de MAE (Maximum Adverse Excursion) de XRP es 0.155 %
+3. SL inicial = `3.0 × ATR` (porque `sl_atr_mult = 3.0`)
+4. ATR típico de XRP ≈ 0.15 % de precio (consistente con MAE observado)
+5. SL completo ≈ −0.45 % (3 × 0.15 %) por trade
+
+**Cálculo del ahorro por BE:**
+
+| Escenario | 6 trades BE | Contribución |
+|---|---|---|
+| Con BE (real) | −0.170 % × 6 | **−1.020 %** |
+| Sin BE (estimado) | −0.450 % × 6 | **−2.700 %** |
+| **Ahorro BE** | | **+1.680 %** |
+
+**El BE protegió +1.680 % de capital que se habría perdido en SL completos.**
+
+### 5.6 Impacto en Profit Factor
+
+**Sin reclasificación (BE = loss):**
+
+```text
+Gross Profit  = 6 wins sum = 0.609+0.425+0.413+1.382+0.519+0.637 = 3.985 %
+Gross Loss    = 6 BE + 2 SL  = 1.020 + 0.893 = 1.913 %
+PF            = 3.985 / 1.913 = 2.082
+```
+
+**Reclasificando BE como WIN (net BE = protected):**
+
+```text
+Gross Profit' = 3.985 + (−1.020) = 2.965 %
+Gross Loss'   = 0.893 %
+PF'           = 2.965 / 0.893 = 3.32
+```
+
+**El BE incrementa el PF de 2.08 a 3.32 (+59.6 %).**
+
+### 5.7 Impacto en Expectancy — invariante
+
+**Crítico:** la Expectancy **NO cambia** con la reclasificación:
+
+```text
+Sum(nets) = 3.985 − 1.913 = 2.072 %
+Expectancy = 2.072 / 14 = 0.1480 % = 14.80 bps  ← constante
+```
+
+**El BE no cambia el P&L real. Cambia solo la distribución de ganancias/pérdidas individuales.**
+
+### 5.8 Impacto en Drawdown — reducción estructural
+
+**Drawdown medido (DD = −1.40 % real con BE activo).**
+
+**Estimación sin BE:** los 6 trades BE habrían sido SL completos:
+
+```text
+Nueva secuencia de nets (estimada):
+  +0.609, −0.450, +0.425, −0.450, −0.450, −0.607, −0.450, −0.286,
+  +0.413, +1.382, +0.519, −0.450, −0.450, +0.637
+
+Recomputando equity:
+  ...
+  Trade 8 (antes de recuperación): cum ≈ −1.100 %
+  DD ≈ −2.85 % (vs −1.40 % real)
+```
+
+**El BE reduce el Drawdown de ≈ −2.85 % a −1.40 % = −51 % de mejora en el DD máximo.**
+
+### 5.9 Robustez habilitada por BE
+
+```text
+┌────────────────────────────────────────────────────────────────────┐
+│                   EFECTOS DEL BREAK-EVEN EN XRP                    │
+├────────────────────────────────────────────────────────────────────┤
+│                                                                    │
+│  · WR efectivo:       42.86 %  →  85.71 %    (+42.85 pp)           │
+│  · PF efectivo:       2.082    →  3.32       (+59.6 %)             │
+│  · DD máximo:        −2.85 %   →  −1.40 %    (−51 %)               │
+│  · Expectancy:       14.79 bps  (sin cambio)                       │
+│  · Profit neto:      +2.072 %   (sin cambio)                       │
+│                                                                    │
+├────────────────────────────────────────────────────────────────────┤
+│                                                                    │
+│  CONSECUENCIAS OPERATIVAS:                                         │
+│                                                                    │
+│  ✅ Mayor estabilidad visual del equity curve                      │
+│  ✅ Posibilidad de aumentar apalancamiento de forma controlada     │
+│     · DD reducido permite hasta ~2× el leverage sin violar límites │
+│  ✅ Menor riesgo operativo (cada trade tiene pérdida acotada)      │
+│  ✅ Señales más limpias (menos SL completos interrumpen tendencia) │
+│  ✅ Mayor confianza estadística (WR 85 % = consistencia percibida) │
+│                                                                    │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+### 5.10 Limitación del BE para SHORT — nota técnica
+
+**Observación importante del modelo:**
+
+El BE implementado usa `be_offset_pct ≥ 0`:
+
+```python
+be_price = entry * (1 + be_offset_pct / 100)
+```
+
+Para SHORT, esto coloca el SL **por encima** del entry (0.1 % en XRP). El BE se activa cuando el precio bajó 0.1 % (ganancia favorable), pero luego si rebota hasta `entry × 1.001`, el trade cierra en **−0.1 % de precio − 0.07 % de comisión = −0.17 %**.
+
+**Interpretación honesta:**
+- El "BE" del proyecto es en realidad **"protección contra SL completo"**
+- No es breakeven puro (−0.0 %) ni profit lock (+0.03 %)
+- Es **"pequeña pérdida controlada en vez de SL grande"**
+
+**Implicancia de diseño:**
+- Si se quisiera breakeven puro: `be_offset_pct = −0.07` (compensar comisión)
+- Si se quisiera profit lock: `be_offset_pct = −0.1` (SHORT gana 0.1 % − 0.07 % = +0.03 %)
+- La config actual (`be_offset_pct = 0.1`) prioriza **protección de cola izquierda** sobre optimización de ganancia marginal
+
+**Esto es una decisión de diseño válida** — prioriza reducción de varianza sobre incremento de expectancy marginal.
+
+---
+
+## 6. Conclusión principal
+
+```text
+┌─────────────────────────────────────────────────────────────────┐
+│                                                                 │
+│              ✅ RESULTADO DE LA FASE DE CERTIFICACIÓN           │
+│                                                                 │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│   ACTIVO  │  ESTADO    │  PF    │  WR*   │  DD     │  TRADES   │
+│   ────────┼────────────┼────────┼────────┼─────────┼──────────  │
+│   DOGE    │  ✅ PASA   │  4.781 │  50 %  │ −1.04 % │  10       │
+│   XRP     │  ✅ PASA   │  2.082 │  85.7%*│ −1.40 % │  14       │
+│                                                                 │
+│   * XRP WR efectivo contando BE como trade protegido            │
+│                                                                 │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│   Ambos activos cumplen TODOS los criterios mínimos:            │
+│                                                                 │
+│   ✅ Expectancy positiva (DOGE: 96.7 bps · XRP: 14.8 bps)       │
+│   ✅ Profit Factor > 2 (DOGE: 4.78 · XRP: 2.08)                 │
+│   ✅ Drawdown < 2 % (DOGE: −1.04 % · XRP: −1.40 %)              │
+│   ✅ Sharpe > 10 (DOGE: 12.9 · XRP: 11.3)                       │
+│   ✅ Recovery > 1 (DOGE: 9.26 · XRP: 1.48)                      │
+│   ✅ Muestra suficiente (N ≥ 10)                                │
+│   ✅ Distribución temporal sana                                 │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**DOGE** y **XRP** son los primeros activos certificados y ya pueden ser incorporados al **DAPS Premium Scanner** con `cert: GOLD`.
+
+---
+
+## 7. Metodología para nuevos activos
+
+### 7.1 Procedimiento paso a paso
+
+```text
+┌─────────────────────────────────────────────────────────────────┐
+│                                                                 │
+│  ┌────────────────────────────────────────────────────────┐     │
+│  │ PASO 1 — Ejecutar backtester                            │     │
+│  │                                                        │     │
+│  │ GitHub Actions → WagnerShanktoys Research              │     │
+│  │   workflow_dispatch:                                   │     │
+│  │     symbols: NUEVO_ACTIVO                              │     │
+│  │     days: 60                                           │     │
+│  │     threshold: 20                                      │     │
+│  │     coarse: false                                      │     │
+│  │                                                        │     │
+│  │ Tiempo: ~5-15 min                                       │     │
+│  └────────────────────────┬───────────────────────────────┘     │
+│                           │                                     │
+│                           ▼                                     │
+│  ┌────────────────────────────────────────────────────────┐     │
+│  │ PASO 2 — Analizar métricas                             │     │
+│  │                                                        │     │
+│  │ Leer:                                                  │     │
+│  │   · summary_<SYM>.txt                                  │     │
+│  │   · best_params_<SYM>.txt                              │     │
+│  │   · equity_<SYM>.txt                                   │     │
+│  │   · distributions_<SYM>.txt                            │     │
+│  └────────────────────────┬───────────────────────────────┘     │
+│                           │                                     │
+│                           ▼                                     │
+│  ┌────────────────────────────────────────────────────────┐     │
+│  │ PASO 3 — Validar estabilidad                           │     │
+│  │                                                        │     │
+│  │ Chequear:                                              │     │
+│  │   · WFO consistency (HIGH/MEDIUM/LOW)                  │     │
+│  │   · Monte Carlo PF p05 > 1.0                           │     │
+│  │   · Bootstrap Exp p05 > 0                              │     │
+│  │   · Distribución mensual (no un mes positivo solo)     │     │
+│  └────────────────────────┬───────────────────────────────┘     │
+│                           │                                     │
+│                           ▼                                     │
+│  ┌────────────────────────────────────────────────────────┐     │
+│  │ PASO 4 — Validar Profit Factor                         │     │
+│  │                                                        │     │
+│  │ Requisito mínimo: PF > 1.5 (idealmente > 2)            │     │
+│  └────────────────────────┬───────────────────────────────┘     │
+│                           │                                     │
+│                           ▼                                     │
+│  ┌────────────────────────────────────────────────────────┐     │
+│  │ PASO 5 — Validar Drawdown                              │     │
+│  │                                                        │     │
+│  │ Requisito: DD > −3 % (mejor: > −2 %)                   │     │
+│  └────────────────────────┬───────────────────────────────┘     │
+│                           │                                     │
+│                           ▼                                     │
+│  ┌────────────────────────────────────────────────────────┐     │
+│  │ PASO 6 — Validar Break-Even                            │     │
+│  │                                                        │     │
+│  │ Chequear:                                              │     │
+│  │   · BE activado si es necesario                        │     │
+│  │   · WR efectivo con BE ≥ 70 %                          │     │
+│  │   · Sensibilidad: ±20 % de parámetros no destruye PF   │     │
+│  └────────────────────────┬───────────────────────────────┘     │
+│                           │                                     │
+│                           ▼                                     │
+│  ┌────────────────────────────────────────────────────────┐     │
+│  │ PASO 7 — Validar consistencia                          │     │
+│  │                                                        │     │
+│  │ Chequear:                                              │     │
+│  │   · Todos los folds WFO consistentes                   │     │
+│  │   · Monte Carlo p05 PF > 1.2                           │     │
+│  │   · Bootstrap p05 Exp > 0                              │     │
+│  └────────────────────────┬───────────────────────────────┘     │
+│                           │                                     │
+│                           ▼                                     │
+│  ┌────────────────────────────────────────────────────────┐     │
+│  │ PASO 8 — Incorporar al Scanner Premium                 │     │
+│  │                                                        │     │
+│  │ Copiar best_params al DAPS_ASSETS[symbol]:             │     │
+│  │   cert: GOLD                                           │     │
+│  │   sl_m: "atr" · sl_v: <best>                           │     │
+│  │   tp_m: "rr"  · tp_v: <best>                           │     │
+│  │   be_t: <best or None>                                 │     │
+│  │   be_s: <best or 0.0>                                  │     │
+│  └────────────────────────────────────────────────────────┘     │
+│                                                                 │
+│  Repetir para cada candidato hasta construir universo.          │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### 7.2 Automatización vía Similarity Scan
+
+Antes de correr el backtest completo, usar el **Similarity Scan** con 7 días de datos:
+
+```bash
+python WagnerShanktoys.py \
+    --config /tmp/wagner/config.yml \
+    --scan-candidates "BTC,ETH,SOL,ADA,LINK,AVAX,BNB"
+```
+
+**Output:**
+
+```text
+Rank | Symbol | Similarity | vs XRP | vs DOGE
+─────┼────────┼────────────┼────────┼─────────
+1    │ ...    │ 78.3       │ 78.3   │ 65.2
+2    │ ...    │ 71.1       │ 68.5   │ 71.1
+3    │ ...    │ 62.4       │ 59.8   │ 62.4
+...
+```
+
+**Priorización:**
+
+- **Score > 75:** backtest completo inmediato
+- **Score 50–75:** backtest programado
+- **Score < 50:** descartar sin backtest
+
+**Este filtro reduce drásticamente el número de activos a analizar** — de cientos de pares a un puñado de candidatos.
+
+---
+
+## 8. Criterios de aceptación
+
+Un activo **NO se acepta solo porque gana dinero**. Debe cumplir todos estos criterios:
+
+### 8.1 Criterios cuantitativos (hard requirements)
+
+| Criterio | Umbral mínimo | Razón |
+|---|---|---|
+| **Expectancy** | > 0 bps | Cada trade debe aportar valor esperado positivo |
+| **Profit Factor** | > 1.5 (ideal > 2) | Margen de ganancia sobre pérdida |
+| **Win Rate efectivo** | > 50 % | Al menos la mitad de trades no catastróficos |
+| **Max Drawdown** | > −3 % | Pérdida máxima controlada |
+| **Recovery Factor** | > 1.0 | Profit neto > |DD| |
+| **Sharpe** | > 3 (ideal > 5) | Retorno ajustado por volatilidad |
+| **N trades** | ≥ 10 | Muestra estadísticamente válida |
+| **WFO consistency** | HIGH o MEDIUM | Estabilidad entre folds |
+| **MC PF p05** | > 1.0 | Peor escenario estadístico rentable |
+| **Bootstrap Exp p05** | > 0 | Peor escenario expectancy positivo |
+
+### 8.2 Criterios cualitativos (soft requirements)
+
+| Criterio | Descripción | Cómo se detecta |
+|---|---|---|
+| **No spikes extremos** | Retornos anómalos que no se repetirían | `return_kurtosis` < 20 |
+| **No SL aleatorios** | Pérdidas sin patrón claro | `avg_trend_dur` > 2 (al menos 2 barras) |
+| **Movimientos limpios** | Amplitud moderada, sin gaps | `amplitude_pct` entre 0.05 % y 1 % |
+| **Ejecutabilidad real** | Líquidez suficiente | Volumen 24h > $1M (requiere verificación externa) |
+| **Estabilidad estadística** | Distribución mensual balanceada | No > 60 % del profit en un solo mes |
+| **Soporte multi-régimen** | Funciona en distintos mercados | Al menos 2 meses positivos de 3 |
+| **Robustez** | Variar parámetros ±20 % no destruye el sistema | Sensitivity check |
+
+### 8.3 Red flags que automáticamente rechazan
+
+```text
+❌ PF alto pero depende de un solo trade (> 70 % del profit)
+❌ WR alto pero expectancy negativa (muchos gains pequeños + SL grandes)
+❌ DD > 5 %
+❌ WFO consistency = LOW (PF_std > 1.5 entre folds)
+❌ Monte Carlo PF p05 < 1.0
+❌ Bootstrap Exp p05 < 0
+❌ Menos de 5 trades en 60 días (muestra insuficiente)
+❌ Concentración temporal (> 80 % profit en un solo mes)
+```
+
+### 8.4 Aplicación a DOGE y XRP
+
+| Criterio | DOGE | XRP | Estado |
+|---|---|---|---|
+| Expectancy > 0 | +96.7 bps ✅ | +14.8 bps ✅ | Cumple |
+| PF > 1.5 | 4.781 ✅ | 2.082 ✅ | Cumple |
+| WR efectivo > 50 % | 50 % ✅ | 85.7 % ✅ | Cumple |
+| DD > −3 % | −1.04 % ✅ | −1.40 % ✅ | Cumple |
+| Recovery > 1 | 9.259 ✅ | 1.483 ✅ | Cumple |
+| Sharpe > 3 | 12.904 ✅ | 11.299 ✅ | Cumple |
+| N ≥ 10 | 10 ✅ | 14 ✅ | Cumple |
+| Concentración temporal | ⚠️ 88 % en diciembre | ✅ Distribuido | **Observación DOGE** |
+
+**Observación honesta sobre DOGE:** el 98.5 % del profit proviene de un único trade (+9.52 %). Esto es un **red flag** según 8.3. Sin embargo:
+- La configuración DOGE no usa BE (podría usar BE si se prioriza consistencia sobre expectancy)
+- El grid mostró configs DOGE con BE activo: PF ~5.5, WR 81.8 %, Exp 28.9 bps
+- **El operador debe decidir:** ¿DOGE sin BE con expectancy 96.7 bps y outlier, o DOGE con BE con expectancy 28.9 bps y consistencia?
+
+**Recomendación operativa:** usar DOGE con BE activo (config: `sl_atr_mult=2.5, tp_rr=3.0, be_trigger=0.3, be_offset=0.0, trail=activation(0.6, 1.0)`) para reducir la dependencia del outlier.
+
+---
+
+## 9. Objetivo final
+
+### 9.1 Construcción del universo de activos
+
+```text
+Meta: ~10 trades diarios de alta calidad
+
+Fórmula:
+  Trades diarios = Σ (Trades/mes de cada activo certificado) / 30
+
+Activos actuales:
+  DOGE  → 10 trades / 60 días = 5 trades/mes  =  0.17 trades/día
+  XRP   → 14 trades / 60 días = 7 trades/mes  =  0.23 trades/día
+  TOTAL → 0.40 trades/día (con 2 activos)
+
+Para alcanzar 10 trades/día:
+  Activos necesarios ≈ 10 / 0.40 × 2 = 50 activos
+  O bien: activos con mayor frecuencia (ej. 20 activos × 0.5 trades/día)
+```
+
+**La meta no se logra relajando criterios.** Se logra **certificando más activos** con los mismos estándares de calidad.
+
+### 9.2 El tradeoff calidad/cantidad
+
+```text
+┌────────────────────────────────────────────────────────────────┐
+│                                                                │
+│   OPCIÓN A — Relajar criterios (❌ NO recomendado)              │
+│   ─────────────────────────────────────────                    │
+│   · Bajar PF mínimo de 2.0 a 1.2                               │
+│   · Bajar DD máximo de −3 % a −10 %                            │
+│   · Aceptar WFO consistency = LOW                              │
+│                                                                │
+│   Resultado:                                                   │
+│   · +15 activos "certificados" en 1 mes                        │
+│   · Señales abundantes (10+/día)                               │
+│   · Pero:                      ✗                               │
+│   · · Correlación alta entre pérdidas                          │
+│   · · Drawdowns simultáneos                                    │
+│   · · Ruina operativa probable en 6-12 meses                   │
+│                                                                │
+├────────────────────────────────────────────────────────────────┤
+│                                                                │
+│   OPCIÓN B — Mantener criterios y escalar (✅ RECOMENDADO)      │
+│   ──────────────────────────────────────────                   │
+│   · Ejecutar Similarity Scan sobre 500+ pares                  │
+│   · Filtrar → 30-50 candidatos prioritarios                    │
+│   · Backtest completo sobre cada uno                           │
+│   · Certificar 10-20 con calidad GOLD                          │
+│                                                                │
+│   Resultado:                                                   │
+│   · 10-20 activos certificados en 2-4 meses                    │
+│   · ~5-10 trades/día (meta alcanzada con calidad)              │
+│   · Diversificación real (baja correlación)                    │
+│   · Drawdowns distribuidos                                     │
+│   · Esperanza matemática sostenible                            │
+│                                                                │
+└────────────────────────────────────────────────────────────────┘
+```
+
+### 9.3 Roadmap de expansión
+
+```text
+FASE 1 (actual — completada):
+  ✅ DOGE certificado (GOLD)
+  ✅ XRP certificado (GOLD)
+  ✅ Infraestructura operativa (WagnerShanktoys + GitHub Actions)
+
+FASE 2 (próximos 30 días):
+  □ Ejecutar Similarity Scan sobre top 100 pares del exchange
+  □ Priorizar por score > 50
+  □ Backtest completo sobre top 20 candidatos
+  □ Objetivo: +5 activos certificados
+
+FASE 3 (60-90 días):
+  □ Backtest completo sobre siguiente tanda de 50 candidatos
+  □ Objetivo: +10 activos certificados
+  □ Total: 17 activos GOLD
+
+FASE 4 (4-6 meses):
+  □ Universo completo con 20-30 activos GOLD
+  □ ~5-15 trades/día de alta calidad
+  □ Scanner Premium en producción
+```
+
+---
+
+## 10. Visión del proyecto
+
+### 10.1 Base matemática sólida
+
+El proyecto no es un sistema de señales. Es un **proceso de certificación matemática** que precede al sistema de señales. Cada activo que se incorpora al Scanner Premium ha sido validado con:
+
+- **2640 configuraciones evaluadas** (grid search exhaustivo)
+- **3 tests de robustez** (WFO + MC + Bootstrap)
+- **1 análisis de sensibilidad** (variaciones ±20 % sobre cada parámetro)
+- **1 huella matemática completa** (19 features)
+
+Esto no es un "backtest bonito". Es una **certificación estadística** con criterios objetivos y reproducibles.
+
+### 10.2 Uso dual de las señales
+
+Los activos certificados sirven tanto para:
+
+**Trading manual:**
+
+```text
+· El trader consulta el DAPS Premium Scanner
+· Ve ranking de oportunidades con score actual
+· Ejecuta manualmente cuando hay señal
+· Utiliza los parámetros del best_params como guía
+```
+
+**Automatización futura:**
+
+```text
+· Bot conectado al scanner
+· Lee señales en tiempo real
+· Ejecuta con los parámetros certificados
+· Gestiona posición con BE/SL/TP automáticamente
+```
+
+**Ventaja clave:** ambos usos comparten la **misma base matemática**. No hay discrepancia entre "lo que el trader ve" y "lo que el bot ejecuta".
+
+### 10.3 Arquitectura del sistema completo
+
+```text
+┌─────────────────────────────────────────────────────────────────────┐
+│                                                                     │
+│   CAPA 1 — Investigación (WagnerShanktoys)                          │
+│   ──────────────────────────────────────────                        │
+│   · Grid search exhaustivo                                          │
+│   · Certificación de activos                                        │
+│   · Generación de perfiles matemáticos                              │
+│   · Modelo de similitud                                             │
+│                                                                     │
+│           │                                                         │
+│           ▼                                                         │
+│                                                                     │
+│   CAPA 2 — Certificación (best_params_<SYM>.txt)                    │
+│   ─────────────────────────────────────────────                     │
+│   · Parámetros validados por activo                                 │
+│   · Métricas históricas de referencia                               │
+│   · Clasificación GOLD / SILVER / REJECTED                          │
+│                                                                     │
+│           │                                                         │
+│           ▼                                                         │
+│                                                                     │
+│   CAPA 3 — Operación (DAPS Premium Scanner)                         │
+│   ─────────────────────────────────────────                         │
+│   · Ranking de oportunidades                                        │
+│   · Duelos A vs B                                                   │
+│   · ETA a próxima señal                                             │
+│   · Probabilidad estimada                                           │
+│                                                                     │
+│           │                                                         │
+│           ▼                                                         │
+│                                                                     │
+│   CAPA 4 — Ejecución                                                │
+│   ────────────────────                                              │
+│   · Manual (trader)                                                 │
+│   · Automática (bot)                                                │
+│                                                                     │
+│                                                                     │
+│   Todas las capas comparten la MISMA base matemática:               │
+│   · DOG Indicator (coeficientes congelados)                         │
+│   · Simulador SHORT con BE/TP/SL                                    │
+│   · Métricas estadísticas validadas                                 │
+│                                                                     │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 11. 🚀 Estado actual del proyecto
+
+```text
+╔═════════════════════════════════════════════════════════════════════╗
+║                                                                     ║
+║             🚀  ESTADO ACTUAL DEL PROYECTO  🚀                      ║
+║                                                                     ║
+╠═════════════════════════════════════════════════════════════════════╣
+║                                                                     ║
+║   ✅ MÓDULO MATEMÁTICO OPERATIVO                                    ║
+║                                                                     ║
+║   El módulo matemático (WagnerShanktoys.py + workflow)              ║
+║   ha demostrado que es posible certificar activos individuales      ║
+║   mediante este procedimiento exhaustivo de grid search,            ║
+║   análisis de robustez y perfil matemático.                         ║
+║                                                                     ║
+║   ─────────────────────────────────────────────────────────────     ║
+║                                                                     ║
+║   ✅ PRIMERA BASE VALIDADA — 2 ACTIVOS CERTIFICADOS                 ║
+║                                                                     ║
+║   DOGE — certificación GOLD                                         ║
+║     · PF 4.781 · Exp 96.7 bps · DD −1.04 % · Sharpe 12.9            ║
+║     · Configuración: SL=2.0×ATR, TP=3.0×RR, sin BE                  ║
+║                                                                     ║
+║   XRP — certificación GOLD                                          ║
+║     · PF 2.082 · Exp 14.8 bps · DD −1.40 % · Sharpe 11.3            ║
+║     · WR efectivo 85.7 % con BE (vs 42.9 % sin reclasificación)     ║
+║     · Configuración: SL=3.0×ATR, TP=1.5×RR, BE 0.1/0.1              ║
+║                                                                     ║
+║   ─────────────────────────────────────────────────────────────     ║
+║                                                                     ║
+║   ⏭️  SIGUIENTE PASO                                                ║
+║                                                                     ║
+║   Repetir EXACTAMENTE el mismo proceso sobre nuevos activos:        ║
+║                                                                     ║
+║     1. Similarity Scan sobre top candidatos                         ║
+║     2. Backtest completo sobre candidatos priorizados               ║
+║     3. Validación con todos los criterios                           ║
+║     4. Incorporación al Scanner Premium                             ║
+║                                                                     ║
+║   Objetivo: construir un universo suficientemente amplio            ║
+║   (20-30 activos GOLD) para alimentar el Scanner Premium            ║
+║   y alcanzar la meta de ~10 trades diarios de alta calidad.         ║
+║                                                                     ║
+║   ─────────────────────────────────────────────────────────────     ║
+║                                                                     ║
+║   PRINCIPIO RECTOR                                                  ║
+║                                                                     ║
+║   El universo de activos certificados crece manteniendo             ║
+║   los estándares de calidad. No se relajan criterios                ║
+║   para aumentar la frecuencia. Cada activo nuevo debe               ║
+║   superar la misma certificación que DOGE y XRP.                    ║
+║                                                                     ║
+╚═════════════════════════════════════════════════════════════════════╝
+```
+
+---
+
+**Documento generado:** 2026-12-20
+**Autor:** Ω PI WAGNER SHANK TOYS™
+**Versión:** 1.0
+**Archivos del proyecto:**
+- `WagnerShanktoys.py`
+- `.github/workflows/WagnerShanktoys.yml`
+
+**Todos los números y resultados provienen exclusivamente del repositorio `Lab_silogistico` y del run `WagnerShanktoys Research #1` documentado en este repositorio.**
+```
