@@ -1,0 +1,202 @@
+# ══════════════════════════════════════════════════════════════════════════
+# WagnerShanktoys — GitHub Actions Workflow + Config embebida
+# ══════════════════════════════════════════════════════════════════════════
+# Este ÚNICO archivo contiene:
+#   1) El workflow (on, jobs, steps)
+#   2) La configuración que consume WagnerShanktoys.py (sección EMBEBED CONFIG)
+#
+# La config se materializa a /tmp/wagner_config.yml en runtime y se pasa
+# al Python con --config. No existe otro .yml en el repo.
+#
+# Para modificar parámetros de investigación (grid BE, TP, SL, trailing,
+# robustness, similarity weights): editar SOLO la sección
+# "Write WagnerShanktoys config" más abajo.
+# ══════════════════════════════════════════════════════════════════════════
+
+name: WagnerShanktoys Research
+
+on:
+  # ── Ejecución programada: diario 03:00 UTC ──
+  schedule:
+    - cron: '0 3 * * *'
+
+  # ── Ejecución manual con parámetros ──
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: 'Símbolos separados por coma (ej: XRP,DOGE)'
+        required: false
+        default: 'XRP,DOGE'
+      days:
+        description: 'Días de histórico 1m (ej: 60)'
+        required: false
+        default: '60'
+      threshold:
+        description: 'Score threshold SHORT (ej: 20)'
+        required: false
+        default: '20'
+      coarse:
+        description: 'Usar grid coarse (más rápido, menor resolución)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  research:
+    name: Research XRP & DOGE
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    env:
+      WAGNER_SYMBOLS:   ${{ github.event.inputs.symbols   || 'XRP,DOGE' }}
+      WAGNER_DAYS:      ${{ github.event.inputs.days      || '60' }}
+      WAGNER_THRESHOLD: ${{ github.event.inputs.threshold || '20' }}
+      WAGNER_COARSE:    ${{ github.event.inputs.coarse    || 'false' }}
+
+    steps:
+      # ── 1. Checkout ──
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. Python ──
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # ── 3. Dependencias (inline, no requirements.txt) ──
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas pyyaml requests
+
+      # ══════════════════════════════════════════════════════════════════
+      # EMBEDDED CONFIG — editar aquí los parámetros de investigación
+      # ══════════════════════════════════════════════════════════════════
+      - name: Write WagnerShanktoys config
+        run: |
+          mkdir -p /tmp/wagner
+          cat > /tmp/wagner/config.yml << 'CONFIG_EOF'
+          symbols:
+            - XRP/USDT
+            - DOGE/USDT
+
+          timeframe: 1m
+          days: 60
+          warmup_bars: 300
+
+          score_threshold: 20.0
+          session: ALL
+
+          costs:
+            commission_bps: 4.0
+            slippage_bps:   2.0
+            spread_bps:     1.0
+
+          optimization:
+            break_even:
+              trigger_min_pct:  0.0
+              trigger_max_pct:  1.0
+              trigger_step_pct: 0.1
+              offset_min_pct:   0.0
+              offset_max_pct:   0.2
+              offset_step_pct:  0.1
+
+            take_profit:
+              rr_min:  1.0
+              rr_max:  3.0
+              rr_step: 0.5
+
+            stop_loss:
+              methods: [atr]
+              atr_min:  1.5
+              atr_max:  3.0
+              atr_step: 0.5
+
+            trailing:
+              modes: [none, immediate, activation]
+              activation_pct_values: [0.3, 0.6]
+              distance_atr_values:   [1.0]
+
+            matrix:
+              enabled: true
+              coarse_only: false
+
+          robustness:
+            wfo_folds: 4
+            mc_iterations: 500
+            bootstrap_iterations: 500
+            sensitivity_range: 0.2
+
+          similarity:
+            reference_symbols: [XRP, DOGE]
+            weights:
+              volatility:      0.20
+              atr_pct:         0.20
+              signal_freq:     0.20
+              score_std:       0.15
+              score_slope_std: 0.15
+              return_kurtosis: 0.10
+            candidate_lookback_days: 7
+
+          output:
+            dir: results
+            save_trades: true
+            save_grid: true
+            save_report: true
+          CONFIG_EOF
+          echo "── config materializada en /tmp/wagner/config.yml ──"
+          cat /tmp/wagner/config.yml
+
+      # ── 4. Cache de datos de mercado (evita re-descarga) ──
+      - name: Cache market data
+        uses: actions/cache@v4
+        with:
+          path: cache/
+          key: wagner-${{ env.WAGNER_SYMBOLS }}-${{ env.WAGNER_DAYS }}
+          restore-keys: |
+            wagner-
+
+      # ── 5. Ejecutar backtester ──
+      - name: Run WagnerShanktoys backtester
+        run: |
+          ARGS="--config /tmp/wagner/config.yml"
+          ARGS="$ARGS --symbols \"$WAGNER_SYMBOLS\""
+          ARGS="$ARGS --days $WAGNER_DAYS"
+          ARGS="$ARGS --threshold $WAGNER_THRESHOLD"
+          if [ "$WAGNER_COARSE" = "true" ]; then
+            ARGS="$ARGS --coarse"
+          fi
+          echo "▶ python WagnerShanktoys.py $ARGS"
+          eval python WagnerShanktoys.py $ARGS
+
+      # ── 6. Mostrar resumen en el log ──
+      - name: Print master report to log
+        if: always()
+        run: |
+          if [ -f results/MASTER_REPORT.txt ]; then
+            echo "══════════════ MASTER REPORT ══════════════"
+            cat results/MASTER_REPORT.txt
+          else
+            echo "(no master report generated)"
+          fi
+
+      # ── 7. Upload artifacts ──
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wagner-results-${{ github.run_number }}
+          path: results/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Upload cache snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wagner-cache-${{ github.run_number }}
+          path: cache/
+          retention-days: 7
+          if-no-files-found: ignore
