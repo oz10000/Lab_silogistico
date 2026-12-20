@@ -1,0 +1,94 @@
+name: Backtest Afinado — Señales Premium Gold
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbols:
+        description: 'Symbols (comma-separated): BTC,ETH,DOGE — leave empty for auto-discover'
+        required: false
+        default: ''
+      symbols_file:
+        description: 'Path to symbols file (alternative to symbols input)'
+        required: false
+        default: ''
+      gold_file:
+        description: 'Path to GOLD symbols file (only used with gold_only=true)'
+        required: false
+        default: ''
+      gold_only:
+        description: 'Analyze only GOLD-tier assets (prescan if no list)'
+        required: false
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+      days:
+        description: 'Days of historical 1m data'
+        required: false
+        default: '90'
+      force_refresh:
+        description: 'Force refresh OHLCV cache'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+jobs:
+  premium_gold_lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache OHLCV
+        uses: actions/cache@v4
+        with:
+          path: cache/
+          key: pgold-cache-${{ github.run_id }}
+          restore-keys: |
+            pgold-cache-
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas pyyaml requests scipy
+
+      - name: Self-test (DAPS-audit)
+        run: python backtest_premium_gold.py --test
+
+      - name: Run Premium Gold Lab
+        env:
+          IN_SYMBOLS:      ${{ github.event.inputs.symbols }}
+          IN_SYMBOLS_FILE: ${{ github.event.inputs.symbols_file }}
+          IN_GOLD_FILE:    ${{ github.event.inputs.gold_file }}
+          IN_GOLD_ONLY:    ${{ github.event.inputs.gold_only }}
+          IN_DAYS:         ${{ github.event.inputs.days }}
+          IN_FORCE:        ${{ github.event.inputs.force_refresh }}
+        run: |
+          set -euo pipefail
+          ARGS=(--config backtest_premium_gold.yml)
+          if [ -n "${IN_SYMBOLS:-}" ]; then ARGS+=(--symbols "${IN_SYMBOLS}"); fi
+          if [ -n "${IN_SYMBOLS_FILE:-}" ]; then ARGS+=(--symbols-file "${IN_SYMBOLS_FILE}"); fi
+          if [ -n "${IN_GOLD_FILE:-}" ]; then ARGS+=(--gold-file "${IN_GOLD_FILE}"); fi
+          if [ "${IN_GOLD_ONLY:-true}" = "true" ]; then ARGS+=(--gold-only); fi
+          if [ -n "${IN_DAYS:-}" ]; then ARGS+=(--days "${IN_DAYS}"); fi
+          if [ "${IN_FORCE:-false}" = "true" ]; then ARGS+=(--force); fi
+          echo "Running: python backtest_premium_gold.py ${ARGS[*]}"
+          python backtest_premium_gold.py "${ARGS[@]}"
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: premium-gold-reports-${{ github.run_number }}
+          path: reports/
+          retention-days: 30
+          if-no-files-found: warn
