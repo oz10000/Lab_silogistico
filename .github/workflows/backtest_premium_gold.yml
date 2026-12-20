@@ -1,39 +1,55 @@
-name: Backtest Afinado — Señales Premium Gold
+name: Backtest Premium Gold — Blocks
 
 on:
   workflow_dispatch:
     inputs:
+      block_size:
+        description: 'Assets per block (default 30, ordered by volume DESC)'
+        required: false
+        default: '30'
+      block_index:
+        description: 'Block index (1-based): 1=assets 1-30, 2=31-60, ...'
+        required: false
+        default: '1'
+      run_all:
+        description: 'Run ALL blocks sequentially (ignores block_index)'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
       symbols:
-        description: 'Symbols (comma-separated): BTC,ETH,DOGE — leave empty for auto-discover'
+        description: 'Override symbols (comma-sep). Leave empty to use blocks.'
         required: false
         default: ''
       symbols_file:
         description: 'Path to symbols file (alternative to symbols input)'
         required: false
         default: ''
-      gold_file:
-        description: 'Path to GOLD symbols file (only used with gold_only=true)'
-        required: false
-        default: ''
-      gold_only:
-        description: 'Analyze only GOLD-tier assets (prescan if no list)'
-        required: false
-        default: 'true'
-        type: choice
-        options: ['true', 'false']
       days:
-        description: 'Days of historical 1m data'
+        description: 'Days of 1m historical data'
         required: false
         default: '90'
+      gold_only:
+        description: 'Only GOLD-tier assets (post-filter)'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
       force_refresh:
         description: 'Force refresh OHLCV cache'
         required: false
         default: 'false'
         type: choice
         options: ['false', 'true']
+      run_daps:
+        description: 'Run DAPS-100X on first asset of the block'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
 
 jobs:
-  premium_gold_lab:
+  premium_gold_block:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
@@ -56,31 +72,37 @@ jobs:
           restore-keys: |
             pgold-cache-
 
-      - name: Install deps
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install numpy pandas pyyaml requests scipy
 
-      - name: Self-test (DAPS-audit)
+      - name: Self-test
         run: python backtest_premium_gold.py --test
 
-      - name: Run Premium Gold Lab
+      - name: Run Backtest Premium Gold (Block)
         env:
+          IN_BLOCK_SIZE:   ${{ github.event.inputs.block_size }}
+          IN_BLOCK_INDEX:  ${{ github.event.inputs.block_index }}
+          IN_RUN_ALL:      ${{ github.event.inputs.run_all }}
           IN_SYMBOLS:      ${{ github.event.inputs.symbols }}
           IN_SYMBOLS_FILE: ${{ github.event.inputs.symbols_file }}
-          IN_GOLD_FILE:    ${{ github.event.inputs.gold_file }}
-          IN_GOLD_ONLY:    ${{ github.event.inputs.gold_only }}
           IN_DAYS:         ${{ github.event.inputs.days }}
+          IN_GOLD_ONLY:    ${{ github.event.inputs.gold_only }}
           IN_FORCE:        ${{ github.event.inputs.force_refresh }}
+          IN_RUN_DAPS:     ${{ github.event.inputs.run_daps }}
         run: |
           set -euo pipefail
           ARGS=(--config backtest_premium_gold.yml)
+          if [ -n "${IN_BLOCK_SIZE:-}" ]; then ARGS+=(--block-size "${IN_BLOCK_SIZE}"); fi
+          if [ -n "${IN_BLOCK_INDEX:-}" ]; then ARGS+=(--block-index "${IN_BLOCK_INDEX}"); fi
+          if [ "${IN_RUN_ALL:-false}" = "true" ]; then ARGS+=(--run-all); fi
           if [ -n "${IN_SYMBOLS:-}" ]; then ARGS+=(--symbols "${IN_SYMBOLS}"); fi
           if [ -n "${IN_SYMBOLS_FILE:-}" ]; then ARGS+=(--symbols-file "${IN_SYMBOLS_FILE}"); fi
-          if [ -n "${IN_GOLD_FILE:-}" ]; then ARGS+=(--gold-file "${IN_GOLD_FILE}"); fi
-          if [ "${IN_GOLD_ONLY:-true}" = "true" ]; then ARGS+=(--gold-only); fi
           if [ -n "${IN_DAYS:-}" ]; then ARGS+=(--days "${IN_DAYS}"); fi
+          if [ "${IN_GOLD_ONLY:-false}" = "true" ]; then ARGS+=(--gold-only); fi
           if [ "${IN_FORCE:-false}" = "true" ]; then ARGS+=(--force); fi
+          if [ "${IN_RUN_DAPS:-false}" = "true" ]; then ARGS+=(--run-daps); fi
           echo "Running: python backtest_premium_gold.py ${ARGS[*]}"
           python backtest_premium_gold.py "${ARGS[@]}"
 
@@ -88,7 +110,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: premium-gold-reports-${{ github.run_number }}
+          name: pgold-reports-block-${{ github.event.inputs.block_index }}-${{ github.run_number }}
           path: reports/
           retention-days: 30
           if-no-files-found: warn
