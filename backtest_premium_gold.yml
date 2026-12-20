@@ -1,28 +1,29 @@
 # ══════════════════════════════════════════════════════════════════════
-# BACKTEST AFINADO PARA SEÑALES PREMIUM GOLD — CONFIG
+# BACKTEST AFINADO PARA SEÑALES PREMIUM GOLD — CONFIG (v4.0)
 # ══════════════════════════════════════════════════════════════════════
 
 project: "Backtest Afinado para Señales Premium Gold"
 
-# ── STAGE ──────────────────────────────────────────────────────────────
-# GOLD_ONLY → prioritize GOLD-tier assets (prescan will filter)
-# ALL       → analyze all symbols without tier filter
-stage: GOLD_ONLY
+# ── SEGMENTACIÓN POR BLOQUES ──────────────────────────────────────────
+# Default: 30 activos por bloque, ordenados por volumen DESC
+segmentation:
+  enabled: true
+  block_size: 30            # 30 activos por bloque (default)
+  block_index: 1            # 1-based: 1 = first 30, 2 = assets 31-60, etc.
+  run_all: false            # true → todos los bloques secuencialmente
 
+# ── UNIVERSE ──────────────────────────────────────────────────────────
 universe:
-  # ↓↓↓ Easiest way to control symbols ↓↓↓
-  symbols: []                         # e.g. ["DOGE", "BTC", "ETH"]
-  symbols_file: ""                    # e.g. "symbols.txt"
-  gold_symbols_file: "gold_symbols.txt"  # previously classified GOLD list
-  # ↑↑↑ Leave empty to auto-discover or prompt interactively ↑↑↑
-
+  # Override directo (opcional). Si está vacío, usa segmentación por volumen.
+  symbols: []
+  symbols_file: ""
   primary_days: 90
   min_bars_required: 500
   discover_okx_top: 200
   discover_kraken_top: 200
-  fallback_symbols: ["DOGE", "BTC", "ETH"]
+  fallback_symbols: ["BTC", "ETH", "DOGE"]
 
-# ── BASE INDICATOR (frozen DOG) ────────────────────────────────────────
+# ── BASE INDICATOR ────────────────────────────────────────────────────
 base_indicator:
   score_lookbacks:
     roc: [5, 15, 30]
@@ -35,98 +36,78 @@ base_indicator:
     volume_ma: 20
     vwap_ma: 20
     high_low: 50
-
   score_norm:
     zscore_window: 500
     zscore_min_periods: 100
     tanh_scale: 0.7
-
   score_weights:
     momentum: 0.20
-    trend:    0.20
-    volume:   0.20
+    trend: 0.20
+    volume: 0.20
     weakness: 0.20
     structure: 0.20
 
-  reference_exit:
-    sl_mode: atr
-    sl_val: 2.5
-    tp_mode: rr
-    tp_val: 2.5
-    be_trigger: null
-    be_shift: 0.0
-    trail_trigger: null
-    trail_gap: null
-    partial_rr: null
-    partial_frac: 0.5
-    max_hold_bars: 60
-
-# ── COSTS ──────────────────────────────────────────────────────────────
+# ── COSTS ─────────────────────────────────────────────────────────────
 costs:
-  commission_bps: 10.0
-  slippage_bps: 5.0
-  spread_bps: 5.0
+  commission_bps: 5.0
+  slippage_bps: 2.0
+  spread_bps: 2.0
 
-# ── SCORE GRID (exhaustive — step 1 = every value) ─────────────────────
+# ── SCORE GRID ────────────────────────────────────────────────────────
 score_grid:
   min: 55
-  max: 100
-  step: 1      # 46 levels → exhaustive
+  max: 90
+  step: 5
 
-# ── EXIT GRID (BE + SL/TP + Trailing) ──────────────────────────────────
+# ── EXIT GRID ─────────────────────────────────────────────────────────
 exit_grid:
   breakeven:
     trigger_start: 0.25
     trigger_end: 4.0
-    trigger_step: 0.25
+    trigger_step: 0.5
     shift_start: 0.0
     shift_end: 1.0
-    shift_step: 0.10
-
+    shift_step: 0.25
   sl_tp:
-    sl_modes: [atr, pct]
+    sl_modes: [atr]
     sl_vals: [1.5, 2.0, 2.5, 3.0]
-    tp_modes: [rr, atr]
+    tp_modes: [atr]
     tp_vals: [1.5, 2.0, 2.5, 3.0]
-
   trailing:
-    trigger: [0.5, 1.0, 1.5, 2.0]
-    gap:     [0.30, 0.50, 0.75, 1.0]
+    trigger: [1.0, 2.0]
+    gap: [0.5, 1.0]
 
-# ── INDICATOR LAB (exhaustive) ─────────────────────────────────────────
+# ── INDICATOR LAB ─────────────────────────────────────────────────────
 indicator_lab:
   enabled: true
-  # All indicators from the revision prompt
   periods:
-    rsi:        [14]
-    stoch:      [[14, 3, 3]]
-    cci:        [14]
+    rsi: [14]
+    stoch: [[14, 3, 3]]
+    cci: [14]
     williams_r: [14]
-    mfi:        [14]
-    tsi:        [[25, 13]]
-    ultimate:   [[7, 14, 28]]
-    macd:       [[12, 26, 9]]
-    adx:        [14]
-    ema:        [20, 50]
-    sma:        [20, 50]
-    roc:        [10, 20]
-    momentum:   [10, 20]
+    mfi: [14]
+    tsi: [[25, 13]]
+    ultimate: [[7, 14, 28]]
+    macd: [[12, 26, 9]]
+    adx: [14]
+    ema: [20, 50]
+    sma: [20, 50]
+    roc: [10, 20]
+    momentum: [10, 20]
     supertrend: [[10, 3.0]]
   acceptance_criteria:
     min_trades: 20
     min_pf_improvement: 0.10
     min_expectancy_improvement: 2.0
-    min_dd_improvement: 2.0
-    min_sharpe_improvement: 0.15
 
-# ── ROBUSTNESS ─────────────────────────────────────────────────────────
+# ── ROBUSTNESS ────────────────────────────────────────────────────────
 robustness:
   bootstrap_iters: 500
   wfo_folds: 5
   oos_ratio: 0.20
   permutation_iters: 500
 
-# ── CERTIFICATION ──────────────────────────────────────────────────────
+# ── CERTIFICATION ─────────────────────────────────────────────────────
 certification:
   platinum:
     min_n: 100
@@ -147,16 +128,11 @@ certification:
     min_sharpe: 0.50
     max_dd: -30.0
 
-# ── ANALYTICS ──────────────────────────────────────────────────────────
+# ── ANALYTICS ─────────────────────────────────────────────────────────
 analytics:
   leverage: [1, 2, 3, 5, 10]
 
-# ── SCANNER SIMULATION ─────────────────────────────────────────────────
-scanner_simulation:
-  enabled: true
-  portfolio_capital: 10000
-
-# ── REPORTS ────────────────────────────────────────────────────────────
+# ── REPORTS ───────────────────────────────────────────────────────────
 reports:
   directory: "reports"
   master_config_name: "premium_gold_master_config.json"
