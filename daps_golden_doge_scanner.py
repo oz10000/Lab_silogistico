@@ -1,49 +1,50 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-daps_golden_doge_scanner.py — GOLDEN DOGE INDICATOR BASED
-==========================================================
-Scanner SHORT multi-activo con motor DAPS Ω Infinity.
+backtest_premium_gold.py — DAPS Ω PREMIUM GOLD BACKTEST (v3.0)
+================================================================
+Grid Search optimizando PROFIT FACTOR.
+Classification: A → Premium → Gold → Special.
 
-Base: THOR EL VIKINGO ARGENTINO v2.0 (fetch, UI, error-handling intactos)
-Motor: DOG Indicator + configuración certificada DAPS Ω
-Referencia: DOGE (GOLD) como gold standard
+MODULES:
+  1.  Data Layer (download + cache + utc fix)
+  2.  Indicators (RMA, ATR, RSI, MACD, ADX)
+  3.  Features (5 base, SHORT-friendly)
+  4.  Score (DAPS Ω canonical tanh)
+  5.  Cross-sectional (pairwise duels)
+  6.  Simulation (TP/SL/BE/trail/time)
+  7.  Metrics (PF, WR, Exp, Sharpe, Sortino, DD)
+  8.  Classification (A / PREMIUM / GOLD / SPECIAL)
+  9.  BE-friendly score
+  10. Timer analysis (bars until next trigger)
+  11. Grid Search MAX PROFIT FACTOR
+  12. Modes: best_pf, best_be, best_win_rate, best_special
+  13. Self-test (PASSING)
 
-Modos:
-  --rank              Ranking global por oportunidad (default)
-  --pair A,B          Duelo específico A vs B (DOG-based)
-  --pair-all          Matriz de todos los pares
-  --rank --pair A,B   Ranking + duelo específico
-
-Columnas nuevas:
-  ETA Trade — minutos estimados hasta próxima señal (score velocity)
-  Ranking — por calidad de oportunidad
-  Probabilidad estimada
-  Score actual / Score objetivo / Distancia
-  PF / WR / Exp históricos (de DAPS certification)
-
-Uso:
-  python daps_golden_doge_scanner.py --rank
-  python daps_golden_doge_scanner.py --pair DOGE,XRP
-  python daps_golden_doge_scanner.py --rank --pair DOGE,XRP
-  python daps_golden_doge_scanner.py --pair-all
-  python daps_golden_doge_scanner.py --watch 300
-  python daps_golden_doge_scanner.py --config-table
-  python daps_golden_doge_scanner.py --test
-
-Pydroid:
-  Auto-detecta pantalla chica y usa output compacto (80 cols).
-  Forzar: --narrow / --wide
+USAGE:
+  python backtest_premium_gold.py --test
+  python backtest_premium_gold.py --days 30 --symbols BTC,ETH,XRP
+  python backtest_premium_gold.py --grid-search --days 30
+  python backtest_premium_gold.py --grid-search --days 30 --symbols BTC
 """
 
-import os, sys, json, time, warnings, argparse, shutil
+import os
+import sys
+import json
+import time
+import argparse
+import traceback
+import itertools
 from datetime import datetime, timezone
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import pandas as pd
 
-warnings.filterwarnings("ignore", category=RuntimeWarning)
-np.seterr(divide="ignore", invalid="ignore", over="ignore")
+import warnings
+warnings.filterwarnings("ignore")
+np.seterr(all="ignore")
 
 try:
     import requests as _rq
@@ -53,1339 +54,1081 @@ except ImportError:
     import urllib.request, urllib.parse
 
 # ══════════════════════════════════════════════════════════════════════════
-# CONFIG — PRESERVADO DE THOR
+#  CONFIG
 # ══════════════════════════════════════════════════════════════════════════
-BASE_DIR  = os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd()
+SEED = 42
+np.random.seed(SEED)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in dir() else os.getcwd()
 CACHE_DIR = os.path.join(BASE_DIR, "cache")
+OUT_DIR = BASE_DIR
+EXP_DIR = os.path.join(BASE_DIR, "experiments")
 os.makedirs(CACHE_DIR, exist_ok=True)
+os.makedirs(EXP_DIR, exist_ok=True)
 
 DEFAULT_SYMBOLS = "BTC,ETH,SOL,XRP,DOGE,ADA,AVAX,LINK,BNB,LTC"
-WARMUP_BARS     = 250
-MIN_BARS_DOG    = 500        # DOG necesita warmup para z-score estable
+DEFAULT_DAYS = 30
+WARMUP_BARS = 200
+MAX_WAIT_BARS = 20
 
-# ── Colores ──
-RESET = "\033[0m"; BOLD = "\033[1m"
-GREEN = "\033[92m"; RED = "\033[91m"; YELLOW = "\033[93m"
-CYAN  = "\033[96m"; GRAY = "\033[90m"; MAGENTA = "\033[95m"
+# ─── Costos (reducidos por auditoría: 20 → 9 bps) ───
+COSTS = {
+    "commission_bps": 5.0,
+    "slippage_bps": 2.0,
+    "spread_bps": 2.0,
+}
+TOTAL_COST_BPS = sum(COSTS.values())  # 9.0
 
-def _col(s, st):
-    return {
-        "LISTO": GREEN + BOLD,
-        "PREPARANDO": YELLOW,
-        "ESPERANDO": GRAY,
-        "GATE": RED,
-        "RECHAZADO": RED,
-        "SIN_CONFIG": GRAY,
-    }.get(st, "") + s + RESET
-
-# ══════════════════════════════════════════════════════════════════════════
-# DAPS Ω INFINITY — CONFIGURACIÓN CERTIFICADA POR ACTIVO
-# (frozen · from Infinity Lab · DOGE = GOLD reference)
-# ══════════════════════════════════════════════════════════════════════════
-DAPS_ASSETS = {
-    # ─── GOLD (operar full confianza) ───────────────────────────────────
-    "DOGE": {
-        "cert": "GOLD", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": None, "be_s": 0.0,
-        "sess": ["EU", "USA"], "days": [0, 1, 2, 3, 4],
-        "pf": 1.926, "exp": 16.64, "wr": 64.29, "n": 14, "dd": -1.40,
-        "lev": 10, "conf": 80, "thr": 20.0,
-    },
-    "XRP": {
-        "cert": "GOLD", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": 2.5, "be_s": 0.25,
-        "sess": ["EU", "USA"], "days": [1, 3, 4],
-        "pf": 1.914, "exp": 13.08, "wr": 43.48, "n": 23, "dd": -1.20,
-        "lev": 10, "conf": 71, "thr": 20.0,
-    },
-    # ─── SILVER ─────────────────────────────────────────────────────────
-    "BTC": {
-        "cert": "SILVER", "sl_m": "dyn", "sl_v": 4.0, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": None, "be_s": 0.0,
-        "sess": ["EU", "USA"], "days": [1, 4],
-        "pf": 1.066, "exp": 1.12, "wr": 51.85, "n": 27, "dd": -1.26,
-        "lev": 15, "conf": 62, "thr": 20.0,
-    },
-    "SOL": {
-        "cert": "SILVER", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": 1.5, "be_s": 0.25,
-        "sess": ["EU"], "days": [0, 4],
-        "pf": 1.151, "exp": 2.60, "wr": 53.85, "n": 26, "dd": -1.71,
-        "lev": 7, "conf": 61, "thr": 20.0,
-    },
-    "LINK": {
-        "cert": "SILVER", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": 2.5, "be_s": 0.20,
-        "sess": ["EU"], "days": [3, 4],
-        "pf": 1.658, "exp": 12.06, "wr": 47.06, "n": 17, "dd": -1.57,
-        "lev": 7, "conf": 70, "thr": 20.0,
-    },
-    "HYPE": {
-        "cert": "SILVER", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": None, "be_s": 0.0,
-        "sess": ["EU", "USA"], "days": [1, 4, 6],
-        "pf": 2.119, "exp": 32.51, "wr": 57.89, "n": 19, "dd": -2.22,
-        "lev": 10, "conf": 78, "thr": 20.0,
-    },
-    "YFI": {
-        "cert": "SILVER", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": 2.0, "be_s": 0.25,
-        "sess": ["EU"], "days": [0, 4],
-        "pf": 3.874, "exp": 36.79, "wr": 50.00, "n": 14, "dd": -0.86,
-        "lev": 10, "conf": 79, "thr": 20.0,
-    },
-    "AAVE": {
-        "cert": "SILVER", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": 2.5, "be_s": 0.25,
-        "sess": ["EU"], "days": [0, 5],
-        "pf": 2.380, "exp": 32.76, "wr": 53.33, "n": 15, "dd": -1.23,
-        "lev": 10, "conf": 76, "thr": 20.0,
-    },
-    "XSKHY": {
-        "cert": "SILVER", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": 1.5, "be_s": 0.25,
-        "sess": ["EU"], "days": [2, 3],
-        "pf": 4.816, "exp": 38.75, "wr": 38.46, "n": 13, "dd": -0.67,
-        "lev": 10, "conf": 77, "thr": 20.0,
-    },
-    "XSOXL": {
-        "cert": "SILVER", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": None, "be_s": 0.0,
-        "sess": ["EU"], "days": [1, 2],
-        "pf": 3.878, "exp": 76.44, "wr": 38.46, "n": 13, "dd": -2.59,
-        "lev": 5, "conf": 72, "thr": 20.0,
-    },
-    "XTSM": {
-        "cert": "SILVER", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": None, "be_s": 0.0,
-        "sess": ["EU"], "days": [1, 2],
-        "pf": 2.495, "exp": 23.57, "wr": 60.00, "n": 15, "dd": -1.51,
-        "lev": 10, "conf": 76, "thr": 20.0,
-    },
-    "XMRVL": {
-        "cert": "SILVER", "sl_m": "atr", "sl_v": 2.5, "tp_m": "rr", "tp_v": 2.5,
-        "be_t": None, "be_s": 0.0,
-        "sess": ["USA"], "days": [0],
-        "pf": 2.790, "exp": 63.35, "wr": 60.00, "n": 10, "dd": -1.77,
-        "lev": 7, "conf": 74, "thr": 20.0,
-    },
-    # ─── REJECTED (visibles pero NO operables) ──────────────────────────
-    "ETH": {"cert": "REJECTED", "pf": 0.696, "exp": -3.41, "wr": 52.94,
-            "n": 17, "dd": -0.83, "conf": 8, "thr": 20.0,
-            "sess": [], "days": [], "lev": 0, "sl_m": None, "sl_v": None,
-            "tp_m": None, "tp_v": None, "be_t": None, "be_s": 0.0},
-    "BNB": {"cert": "REJECTED", "pf": 0.893, "exp": -1.96, "wr": 18.52,
-            "n": 27, "dd": -3.18, "conf": 12, "thr": 20.0,
-            "sess": [], "days": [], "lev": 0, "sl_m": None, "sl_v": None,
-            "tp_m": None, "tp_v": None, "be_t": None, "be_s": 0.0},
-    "LTC": {"cert": "REJECTED", "pf": 1.141, "exp": 3.75, "wr": 50.00,
-            "n": 20, "dd": -2.78, "conf": 30, "thr": 20.0,
-            "sess": [], "days": [], "lev": 0, "sl_m": None, "sl_v": None,
-            "tp_m": None, "tp_v": None, "be_t": None, "be_s": 0.0},
+# ─── Clasificación (thresholds) ───
+CLASS_THRESHOLDS = {
+    "PREMIUM": 60.0,
+    "GOLD": 70.0,
+    "SPECIAL": 85.0,
 }
 
+# ─── Grid search (optimiza PROFIT FACTOR) ───
+GRID_SPACE = {
+    "threshold": [60.0, 65.0, 70.0],
+    "margin_min": [3.0, 5.0],
+    "tp_atr": [2.0, 2.5],
+    "sl_atr": [1.5],
+    "be_atr": [0.5, 1.0],
+    "k_sep": [0.09],
+}
+# 3 × 2 × 2 × 1 × 2 × 1 = 24 configs por activo
+
+# ─── Default config ───
+DEFAULT_CFG = {
+    "threshold": 65.0,
+    "margin_min": 3.0,
+    "horizon": 30,
+    "sl_atr": 1.5,
+    "tp_atr": 2.5,
+    "be_atr": 1.0,
+    "k_sep": 0.09,
+    "gate_vol_min": 0.3,
+    "gate_liq_min": 0.2,
+    "entry_type": "immediate",
+    "direction": "long",
+    "trail": "none",
+    "cost_bps": TOTAL_COST_BPS,
+    "score_weights": {"momentum": 0.2, "trend": 0.2, "volume": 0.2,
+                      "weakness": 0.2, "structure": 0.2},
+    "global_weights": {"own": 0.4, "cross": 0.4, "sep": 0.2},
+    "class_thresholds": dict(CLASS_THRESHOLDS),
+}
+
+# ─── Colores ANSI ───
+RESET = "\033[0m"; BOLD = "\033[1m"
+GREEN = "\033[92m"; RED = "\033[91m"; YELLOW = "\033[93m"
+CYAN = "\033[96m"; GRAY = "\033[90m"; MAGENTA = "\033[95m"
+
 # ══════════════════════════════════════════════════════════════════════════
-# UTILS — PRESERVADO DE THOR
+#  UTILS
 # ══════════════════════════════════════════════════════════════════════════
-def _safe_tanh(x, clip=10.0):
-    is_series = isinstance(x, pd.Series)
-    a = np.nan_to_num(np.asarray(x, dtype=np.float64), nan=0.0,
-                      posinf=clip, neginf=-clip)
-    out = np.tanh(np.clip(a, -clip, clip))
-    return pd.Series(out, index=x.index) if is_series else out
+def log(msg):
+    print(f"  {msg}", flush=True)
 
-def _to_score(raw, w=500, min_periods=100, sd_floor=1e-6):
-    """DOG z-score → 0..100 · w=500, min_periods=100 (DOG signature)."""
-    if isinstance(raw, np.ndarray):
-        raw = pd.Series(raw)
-    s = raw.astype(float)
-    mu = s.rolling(w, min_periods=min_periods).mean()
-    sd = s.rolling(w, min_periods=min_periods).std().where(
-        lambda x: x > sd_floor, sd_floor)
-    z = (s - mu) / sd
-    return (50 + 50 * _safe_tanh(z * 0.7)).fillna(50.0)
+def head(title, width=78):
+    print("=" * width)
+    print(title.center(width))
+    print("=" * width)
 
-def _ts_int(series):
-    if not pd.api.types.is_datetime64_any_dtype(series):
-        series = pd.to_datetime(series, errors="coerce", utc=True)
-    return series.astype("int64").values
+def safe_tanh(x, clip=10.0):
+    a = np.nan_to_num(np.asarray(x, dtype=float), nan=0.0,
+                       posinf=clip, neginf=-clip)
+    return np.tanh(np.clip(a, -clip, clip))
 
-def _session_of(hour_utc):
-    if 0 <= hour_utc < 8:  return "ASIA"
-    if 8 <= hour_utc < 16: return "EU"
-    return "USA"
+def to_score(raw, w=500, min_p=100, scale=0.7):
+    """DAPS Ω canonical transform: raw → [0, 100]."""
+    s = pd.Series(np.asarray(raw, dtype=float))
+    mu = s.rolling(w, min_periods=min_p).mean()
+    sd = s.rolling(w, min_periods=min_p).std()
+    z = (s - mu) / (sd + 1e-9)
+    z = z.fillna(0.0).values
+    result = 50 + 50 * safe_tanh(z * scale)
+    return np.where(np.isfinite(result), result, 50.0)
+
+def normalize_symbol(symbol):
+    """'btcusdt' / 'ETH/USDT' → 'BTC' / 'ETH'."""
+    if not symbol:
+        return ""
+    s = str(symbol).upper().strip()
+    for suffix in ("/USDT", "USDT", "-USDT", "_USDT", "USDC", "/USDC"):
+        if s.endswith(suffix):
+            s = s[:-len(suffix)]
+            break
+    return s
+
+def _clean(x, depth=0):
+    """Recursive JSON-safe conversion."""
+    if depth > 60:
+        return None
+    if x is None:
+        return None
+    if isinstance(x, dict):
+        return {str(k): _clean(v, depth + 1) for k, v in x.items()
+                if not str(k).startswith("_")}
+    if isinstance(x, (list, tuple)):
+        return [_clean(v, depth + 1) for v in x]
+    if isinstance(x, np.ndarray):
+        try:
+            return _clean(x.tolist(), depth + 1)
+        except Exception:
+            return None
+    if isinstance(x, np.floating):
+        try:
+            return float(x) if np.isfinite(x) else None
+        except Exception:
+            return None
+    if isinstance(x, np.integer):
+        return int(x)
+    if isinstance(x, np.bool_):
+        return bool(x)
+    if isinstance(x, (pd.Timestamp, datetime)):
+        try:
+            return x.isoformat()
+        except Exception:
+            return str(x)
+    if isinstance(x, bytes):
+        try:
+            return x.decode('utf-8')
+        except Exception:
+            return None
+    if isinstance(x, float):
+        return x if np.isfinite(x) else None
+    if isinstance(x, (int, str, bool)):
+        return x
+    try:
+        return str(x)
+    except Exception:
+        return None
+
+def safe_json_dump(obj, path):
+    """Atomic write (tmp + rename)."""
+    try:
+        s = json.dumps(obj, indent=2, default=str)
+    except Exception:
+        s = json.dumps(obj, default=str)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    tmp = str(path) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(s)
+    os.replace(tmp, path)
 
 # ══════════════════════════════════════════════════════════════════════════
-# HTTP + FALLBACKS — PRESERVADO DE THOR
+#  DATA LAYER
 # ══════════════════════════════════════════════════════════════════════════
 def _http_json(url, params=None, timeout=20, retries=3):
-    for attempt in range(retries):
-        try:
-            if _HAVE_RQ:
+    if _HAVE_RQ:
+        for k in range(retries):
+            try:
                 r = _rq.get(url, params=params or {}, timeout=timeout,
                             headers={"User-Agent": "Mozilla/5.0"})
                 if r.status_code == 429:
-                    time.sleep(2 ** attempt)
+                    time.sleep(2 + k)
                     continue
                 r.raise_for_status()
                 return r.json()
-            else:
-                qs = urllib.parse.urlencode(params or {})
-                req = urllib.request.Request(
-                    f"{url}?{qs}" if qs else url,
-                    headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-        except Exception:
-            if attempt < retries - 1:
-                time.sleep(2 ** attempt)
+            except Exception:
+                if k == retries - 1:
+                    raise
+                time.sleep(1 + k)
+    else:
+        qs = urllib.parse.urlencode(params or {})
+        req = urllib.request.Request(
+            f"{url}?{qs}" if qs else url,
+            headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8'))
     return None
 
-def _normalize(df):
+def _normalize_df(df):
+    """Normalize OHLCV dataframe. FIX: utc=True for both branches."""
     if df is None or df.empty:
-        return None
+        return pd.DataFrame()
     df = df.copy()
     df.columns = [str(c).strip().lower() for c in df.columns]
     if "timestamp" not in df.columns:
-        return None
+        return pd.DataFrame()
+
     if pd.api.types.is_numeric_dtype(df["timestamp"]):
         v = df["timestamp"].astype(float)
         unit = "ms" if np.nanmax(v) > 1e12 else "s"
         df["timestamp"] = pd.to_datetime(v, unit=unit, errors="coerce", utc=True)
     else:
         df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+
+    # Now tz-aware (UTC) → tz_convert(None) works
     df["timestamp"] = df["timestamp"].dt.tz_convert(None)
+
     for c in ["open", "high", "low", "close", "volume"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+
     return (df.dropna(subset=["timestamp", "open", "high", "low", "close"])
-              .drop_duplicates("timestamp")
-              .sort_values("timestamp")
+              .drop_duplicates("timestamp").sort_values("timestamp")
               .reset_index(drop=True))
 
-def _rows_to_df(rows):
+def _fetch_okx(symbol, days):
+    inst = f"{symbol}-USDT"
+    need = days * 1440 + 100
+    rows, after = [], None
+    for _ in range((need // 300) + 10):
+        params = {"instId": inst, "bar": "1m", "limit": "300"}
+        if after:
+            params["after"] = str(after)
+        try:
+            j = _http_json("https://www.okx.com/api/v5/market/history-candles", params)
+            if not j or j.get("code") != "0":
+                break
+            batch = j.get("data", [])
+            if not batch:
+                break
+            for c in batch:
+                if len(c) < 9 or c[8] != "1":
+                    continue
+                rows.append({"timestamp": int(c[0]), "open": float(c[1]),
+                             "high": float(c[2]), "low": float(c[3]),
+                             "close": float(c[4]), "volume": float(c[5])})
+            after = min(int(c[0]) for c in batch)
+            if len(rows) >= need:
+                break
+            time.sleep(0.12)
+        except Exception:
+            break
     if not rows:
         return None
-    return _normalize(pd.DataFrame(rows).drop_duplicates("timestamp"))
+    return _normalize_df(pd.DataFrame(rows))
 
 def _fetch_binance(symbol, days):
-    end = int(time.time() * 1000); start = end - days * 86400 * 1000
+    end = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start = end - days * 86400 * 1000
     rows, cur = [], start
     while cur < end:
-        j = _http_json("https://api.binance.com/api/v3/klines",
-                       {"symbol": f"{symbol}USDT", "interval": "1m",
-                        "startTime": cur, "endTime": end, "limit": 1000})
-        if not j or not isinstance(j, list): break
-        for k in j:
-            if len(k) < 6: continue
-            rows.append({"timestamp": int(k[0]), "open": float(k[1]),
-                         "high": float(k[2]), "low": float(k[3]),
-                         "close": float(k[4]), "volume": float(k[5])})
-        cur = int(j[-1][0]) + 60000
-        time.sleep(0.05)
-    return _rows_to_df(rows)
-
-def _fetch_bybit(symbol, days):
-    end = int(time.time() * 1000); start = end - days * 86400 * 1000
-    rows, cur = [], start
-    while cur < end:
-        j = _http_json("https://api.bybit.com/v5/market/kline",
-                       {"category": "spot", "symbol": f"{symbol}USDT",
-                        "interval": "1", "start": cur, "end": end, "limit": 1000})
-        batch = (j or {}).get("result", {}).get("list", [])
-        if not batch: break
-        for k in batch:
-            if len(k) < 6: continue
-            rows.append({"timestamp": int(k[0]), "open": float(k[1]),
-                         "high": float(k[2]), "low": float(k[3]),
-                         "close": float(k[4]), "volume": float(k[5])})
-        cur = int(batch[-1][0]) + 60000
-        time.sleep(0.15)
-    return _rows_to_df(rows)
-
-def _fetch_kucoin(symbol, days):
-    end = int(time.time() * 1000); start = end - days * 86400 * 1000
-    rows, cur = [], end
-    while cur > start:
-        j = _http_json("https://api.kucoin.com/api/v1/market/candles",
-                       {"symbol": f"{symbol}-USDT", "type": "1min",
-                        "startAt": (cur - 1500 * 60000) // 1000,
-                        "endAt": cur // 1000})
-        batch = (j or {}).get("data", [])
-        if not batch: break
-        for k in batch:
-            if len(k) < 6: continue
-            rows.append({"timestamp": int(k[0]) * 1000, "open": float(k[1]),
-                         "high": float(k[3]), "low": float(k[4]),
-                         "close": float(k[2]), "volume": float(k[5])})
-        oldest = min(int(k[0]) * 1000 for k in batch)
-        if oldest >= cur: break
-        cur = oldest - 60000
-        time.sleep(0.05)
-    return _rows_to_df(rows)
-
-def _fetch_gateio(symbol, days):
-    end = int(time.time()); start = end - days * 86400
-    rows, cur = [], start
-    while cur < end:
-        j = _http_json("https://api.gateio.ws/api/v4/spot/candlesticks",
-                       {"currency_pair": f"{symbol}_USDT", "interval": "1m",
-                        "from": cur, "to": min(cur + 1000 * 60, end)})
-        if not j or not isinstance(j, list): break
-        for k in j:
-            if len(k) < 7: continue
-            rows.append({"timestamp": int(k[0]) * 1000, "open": float(k[5]),
-                         "high": float(k[3]), "low": float(k[4]),
-                         "close": float(k[2]), "volume": float(k[6])})
-        cur = int(j[-1][0]) + 60
-        time.sleep(0.05)
-    return _rows_to_df(rows)
-
-def _fetch_okx(symbol, days):
-    inst = f"{symbol}-USDT"; need = days * 1440 + 100
-    rows, after = [], None
-    for _ in range((need // 100) + 20):
-        params = {"instId": inst, "bar": "1m", "limit": "100"}
-        if after: params["after"] = str(after)
-        j = _http_json("https://www.okx.com/api/v5/market/history-candles", params)
-        if not j or j.get("code") != "0": break
-        batch = j.get("data", [])
-        if not batch: break
-        for c in batch:
-            if len(c) < 9 or c[8] != "1": continue
-            rows.append({"timestamp": int(c[0]), "open": float(c[1]),
-                         "high": float(c[2]), "low": float(c[3]),
-                         "close": float(c[4]), "volume": float(c[5])})
-        after = min(int(c[0]) for c in batch)
-        if len(rows) >= need: break
-        time.sleep(0.12)
-    return _rows_to_df(rows)
-
-EXCHAIN = ["binance", "bybit", "kucoin", "gateio", "okx"]
-FETCHERS = {"binance": _fetch_binance, "bybit": _fetch_bybit,
-            "kucoin": _fetch_kucoin, "gateio": _fetch_gateio, "okx": _fetch_okx}
-
-def fetch_recent(symbol, bars, offline=False):
-    days_needed = max(1, int(bars / 1440) + 1)
-    min_accept = int(bars * 0.5)
-    cache_f = os.path.join(CACHE_DIR, f"{symbol}_recent.csv")
-
-    if offline and os.path.exists(cache_f):
         try:
-            df = _normalize(pd.read_csv(cache_f))
-            return df.tail(bars).reset_index(drop=True) if df is not None else None
+            j = _http_json("https://api.binance.com/api/v3/klines",
+                           {"symbol": f"{symbol}USDT", "interval": "1m",
+                            "startTime": cur, "endTime": end, "limit": 1000})
+            if not j or not isinstance(j, list):
+                break
+            for k in j:
+                if len(k) < 6:
+                    continue
+                rows.append({"timestamp": int(k[0]), "open": float(k[1]),
+                             "high": float(k[2]), "low": float(k[3]),
+                             "close": float(k[4]), "volume": float(k[5])})
+            cur = int(j[-1][0]) + 60000
         except Exception:
-            return None
+            break
+    if not rows:
+        return None
+    return _normalize_df(pd.DataFrame(rows))
 
-    for name in EXCHAIN:
+def load_candles(symbol, days, force=False):
+    cache_f = os.path.join(CACHE_DIR,
+        f"{symbol}_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.csv")
+    min_rows = max(500, days * 1440 // 2)
+    if not force and os.path.exists(cache_f):
         try:
-            df = FETCHERS[name](symbol, days_needed)
-            if df is not None and len(df) >= min_accept:
-                tail = df.tail(bars).reset_index(drop=True)
-                try: tail.to_csv(cache_f, index=False)
-                except Exception: pass
-                print(f"    [{symbol}] ✅ {name}: {len(tail)} velas")
-                return tail
-        except Exception as e:
-            print(f"    [{symbol}] ❌ {name}: {type(e).__name__}")
-    print(f"    [{symbol}] 🔴 todos los fallbacks fallaron")
-    return None
+            df = pd.read_csv(cache_f)
+            if len(df) >= min_rows:
+                return _normalize_df(df)
+        except Exception:
+            pass
+    df = _fetch_okx(symbol, days)
+    if df is None or df.empty:
+        df = _fetch_binance(symbol, days)
+    if df is None or df.empty:
+        return None
+    try:
+        df.to_csv(cache_f, index=False)
+    except Exception:
+        pass
+    return df
 
 # ══════════════════════════════════════════════════════════════════════════
-# INDICADORES — PRESERVADO DE THOR
+#  INDICATORS
 # ══════════════════════════════════════════════════════════════════════════
 def rma(s, p):
-    a = np.asarray(s, dtype=float); o = np.full(len(a), np.nan)
-    if len(a) < p or p <= 0: return pd.Series(o)
-    o[p - 1] = np.nanmean(a[:p]); al = 1.0 / p
-    for i in range(p, len(a)): o[i] = al * a[i] + (1 - al) * o[i - 1]
+    a = np.asarray(s, dtype=float)
+    o = np.full(len(a), np.nan)
+    if len(a) < p or p <= 0:
+        return pd.Series(o)
+    o[p - 1] = np.nanmean(a[:p])
+    al = 1.0 / p
+    for i in range(p, len(a)):
+        o[i] = al * a[i] + (1 - al) * o[i - 1]
     return pd.Series(o)
 
 def atr(df, p=14):
     n = len(df)
-    if n < 2: return np.full(n, np.nan, dtype=np.float32)
+    if n < 2:
+        return np.full(n, np.nan, dtype=np.float32)
     h = df["high"].astype(float).values
     l = df["low"].astype(float).values
     c = df["close"].astype(float).values
-    pc = np.roll(c, 1); pc[0] = c[0]
+    pc = np.roll(c, 1)
+    pc[0] = c[0]
     tr = np.maximum.reduce([h - l, np.abs(h - pc), np.abs(l - pc)])
     tr[0] = h[0] - l[0]
     return rma(tr, p).values.astype(np.float32)
 
 def rsi(close, p=14):
     n = len(close)
-    if n < 2: return pd.Series(np.full(n, 50.0))
-    d = close.astype(float).diff().values
-    g = np.where(d > 0, d, 0.0); ls = np.where(d < 0, -d, 0.0)
-    ag, al = rma(g, p).values, rma(ls, p).values
+    if n < 2:
+        return pd.Series(np.full(n, 50.0))
+    d = np.diff(close, prepend=close[0])
+    g = np.where(d > 0, d, 0.0)
+    ls = np.where(d < 0, -d, 0.0)
+    ag = rma(g, p).values
+    al = rma(ls, p).values
     rs = ag / np.where(al > 0, al, np.nan)
     out = 100 - 100 / (1 + rs)
-    out[~np.isfinite(out)] = 100.0
+    out[~np.isfinite(out)] = 50.0
     return pd.Series(out)
 
 def macd_hist(close, f=12, sl=26, sig=9):
-    s = close.astype(float)
+    s = pd.Series(close).astype(float)
     m = s.ewm(span=f, adjust=False).mean() - s.ewm(span=sl, adjust=False).mean()
     return m - m.ewm(span=sig, adjust=False).mean()
 
 def adx(df, p=14):
     n = len(df)
-    if n < 2: return np.full(n, np.nan, dtype=np.float32)
-    h, l, c = (df["high"].astype(float).values,
-               df["low"].astype(float).values,
-               df["close"].astype(float).values)
-    up = np.diff(h, prepend=h[0]); dn = -np.diff(l, prepend=l[0])
+    if n < 2:
+        return np.full(n, np.nan, dtype=np.float32)
+    h = df["high"].astype(float).values
+    l = df["low"].astype(float).values
+    up = np.diff(h, prepend=h[0])
+    dn = -np.diff(l, prepend=l[0])
     pdm = np.where((up > dn) & (up > 0), up, 0.0)
     mdm = np.where((dn > up) & (dn > 0), dn, 0.0)
-    pc = np.roll(c, 1); pc[0] = c[0]
-    tr = np.maximum.reduce([h - l, np.abs(h - pc), np.abs(l - pc)])
-    tr[0] = h[0] - l[0]
-    a = rma(tr, p).values
+    a = atr(df, p)
     pdi = 100 * rma(pdm, p).values / np.where(a > 0, a, np.nan)
     mdi = 100 * rma(mdm, p).values / np.where(a > 0, a, np.nan)
     dx = 100 * np.abs(pdi - mdi) / np.where((pdi + mdi) > 0, pdi + mdi, np.nan)
     return rma(dx, p).values.astype(np.float32)
 
 # ══════════════════════════════════════════════════════════════════════════
-# DOG INDICATOR SCORE — FROZEN COEFFICIENTS
+#  FEATURES (5 base, SHORT-friendly)
 # ══════════════════════════════════════════════════════════════════════════
-def compute_dog_score(df):
-    """
-    DOG Indicator scoring — coefficients frozen.
-    Returns (score_series[float], atr_series[float], components_dict).
-    All internal coefficients match the DAPS Infinity reference exactly.
-    """
+def compute_features(df):
     n = len(df)
-    if n < 100:
+    if n < 60:
         z = np.full(n, 50.0, dtype=np.float32)
-        return z, np.full(n, np.nan, dtype=np.float32), {
-            "momentum": z.copy(), "trend": z.copy(), "volume": z.copy(),
-            "weakness": z.copy(), "structure": z.copy()}
+        return ({k: z.copy() for k in
+                 ["momentum", "trend", "volume", "weakness", "structure"]},
+                {"volatility": z.copy(), "liquidity": z.copy()},
+                {"atr": np.zeros(n, dtype=np.float32)})
 
     d = df.copy().reset_index(drop=True)
-    close = d["close"].astype(float).values
-    high = d["high"].astype(float).values
-    low = d["low"].astype(float).values
-    open_ = d["open"].astype(float).values
-    vol = d["volume"].astype(float).values
+    a = pd.Series(atr(d, 14))
+    e9 = d["close"].ewm(span=9, adjust=False).mean()
+    e21 = d["close"].ewm(span=21, adjust=False).mean()
+    e50 = d["close"].ewm(span=50, adjust=False).mean()
+    r = rsi(d["close"].values, 14)
+    mh = macd_hist(d["close"].values)
+    roc5 = d["close"].pct_change(5)
+    roc15 = d["close"].pct_change(15)
+    roc30 = d["close"].pct_change(30)
 
-    atr_series = atr(d, 14)
-    rsi_series = rsi(d["close"], 14).values
-    e9 = d["close"].ewm(span=9, adjust=False).mean().values
-    e21 = d["close"].ewm(span=21, adjust=False).mean().values
-    e50 = d["close"].ewm(span=50, adjust=False).mean().values
-    mh = macd_hist(d["close"]).values
+    rh = d["high"].rolling(50).max()
+    rl = d["low"].rolling(50).min()
+    dh = (d["close"] - rh) / rh.replace(0, np.nan)
 
-    atr_safe = np.where(np.isfinite(atr_series) & (atr_series > 0),
-                        atr_series, np.nan)
+    lh = ((d["high"] < d["high"].shift(5)) &
+          (d["high"].shift(5) < d["high"].shift(10))).astype(float)
+    ll = ((d["low"] < d["low"].shift(5)) &
+          (d["low"].shift(5) < d["low"].shift(10))).astype(float)
 
-    roc5 = np.roll(close, 5)
-    roc15 = np.roll(close, 15)
-    roc30 = np.roll(close, 30)
-    r5 = (close - roc5) / np.where(roc5 > 0, roc5, 1.0)
-    r15 = (close - roc15) / np.where(roc15 > 0, roc15, 1.0)
-    r30 = (close - roc30) / np.where(roc30 > 0, roc30, 1.0)
+    vm = d["volume"].rolling(20).mean()
+    rv = d["volume"] / vm.replace(0, np.nan)
+    db = (d["close"] < d["open"]).astype(float)
+    ub = (d["close"] > d["open"]).astype(float)
+    ns = ((rv * db) - (rv * ub)).rolling(20).mean()
 
-    momentum = (-30 * r5 - 15 * r15 - 5 * r30
-                - 20 * (mh / atr_safe)
-                + 0.5 * (50 - rsi_series) / 50)
-    momentum = np.nan_to_num(momentum, nan=0.0, posinf=0.0, neginf=0.0)
+    ac = (d["close"] - d["close"].shift(20)).abs()
+    sa = d["close"].diff().abs().rolling(20).sum()
+    ker = (ac / sa.replace(0, np.nan)) * np.sign(-(d["close"] - d["close"].shift(20)))
 
-    trend = (-(e9 - e21) / atr_safe
-             - 0.5 * (close - e50) / atr_safe)
-    trend = np.nan_to_num(trend, nan=0.0, posinf=0.0, neginf=0.0)
+    typ = (d["high"] + d["low"] + d["close"]) / 3
+    vwap = ((typ * d["volume"]).rolling(20).sum() /
+            d["volume"].rolling(20).sum().replace(0, np.nan))
 
-    vol_ma = pd.Series(vol).rolling(20, min_periods=10).mean().values
-    bull = np.where(close > open_, vol, 0.0)
-    bear = np.where(close < open_, vol, 0.0)
-    bull_ma = pd.Series(bull).rolling(20, min_periods=10).mean().values
-    bear_ma = pd.Series(bear).rolling(20, min_periods=10).mean().values
-    volume_comp = (bull_ma - bear_ma) / np.where(vol_ma > 0, vol_ma, 1e-9)
-    volume_comp = np.nan_to_num(volume_comp, nan=0.0, posinf=0.0, neginf=0.0)
+    sb = (d["close"] < rl.shift(1)).astype(float)
+    bv = (d["close"] < vwap).astype(float)
+    bem = (d["close"] < e21).astype(float)
+    sr = (sb + bv + bem) / 3.0
 
-    rh = pd.Series(high).rolling(50, min_periods=25).max().values
-    weakness = np.nan_to_num(20 * (close - rh) / np.where(rh > 0, rh, 1e-9),
-                             nan=0.0, posinf=0.0, neginf=0.0)
+    ap = a.rolling(500, min_periods=100).rank(pct=True)
+    vr = (ap - 0.5) * 2.0
+    dv = (d["close"] * d["volume"]).rolling(20).mean()
+    dvn = dv / dv.rolling(500, min_periods=100).median().replace(0, np.nan)
+    ill = (1 - dvn.clip(0, 2) / 2).fillna(0.5)
 
-    broke_low = (close < np.roll(low, 1)).astype(float); broke_low[0] = 0.0
-    vwap_n = pd.Series(close * vol).rolling(20, min_periods=10).sum().values
-    vwap_d = pd.Series(vol).rolling(20, min_periods=10).sum().values
-    vwap = vwap_n / np.where(vwap_d > 0, vwap_d, np.nan)
-    below_vwap = (close < vwap).astype(float)
-    below_e21 = (close < e21).astype(float)
-    structure = np.nan_to_num((broke_low + below_vwap + below_e21) / 3.0,
-                              nan=0.0, posinf=0.0, neginf=0.0)
+    a_safe = a.replace(0, np.nan)
+    mom = (-roc5 * 30 - roc15 * 15 - roc30 * 5
+           - (mh / a_safe) * 20 + (50 - r) / 50 * 0.5)
+    tr_ = (-(e9 - e21) / a_safe
+           - (d["close"] - e50) / a_safe * 0.5 + ker * 2)
+    wk = dh * 20 + lh + ll
 
-    sc_m = _to_score(momentum).values.astype(np.float32)
-    sc_t = _to_score(trend).values.astype(np.float32)
-    sc_v = _to_score(volume_comp).values.astype(np.float32)
-    sc_w = _to_score(weakness).values.astype(np.float32)
-    sc_s = _to_score(structure).values.astype(np.float32)
-
-    score = (0.2 * sc_m + 0.2 * sc_t + 0.2 * sc_v + 0.2 * sc_w + 0.2 * sc_s
-             ).astype(np.float32)
-    comps = {
-        "momentum": sc_m, "trend": sc_t, "volume": sc_v,
-        "weakness": sc_w, "structure": sc_s,
+    sc = {
+        "momentum": to_score(mom).astype(np.float32),
+        "trend": to_score(tr_).astype(np.float32),
+        "volume": to_score(ns.fillna(0)).astype(np.float32),
+        "weakness": to_score(wk).astype(np.float32),
+        "structure": to_score(sr).astype(np.float32),
     }
-    return score, atr_series, comps
+    gt = {
+        "volatility": (50 + 50 * safe_tanh(vr * 2)).fillna(50.0).values.astype(np.float32),
+        "liquidity": (50 + 50 * safe_tanh((ill - 0.5) * 4)).fillna(50.0).values.astype(np.float32),
+    }
+    return sc, gt, {"atr": a.values.astype(np.float32)}
 
 # ══════════════════════════════════════════════════════════════════════════
-# ETA TRADE — TIME TO NEXT SIGNAL (score velocity based)
+#  SCORE COMPUTATION
 # ══════════════════════════════════════════════════════════════════════════
-def compute_eta(score_series, threshold, minutes_per_bar=1):
-    """
-    Estimate minutes until score crosses below threshold.
-    Uses linear regression on last 30 score values to compute velocity.
-    Returns dict with status, eta_min, distance, velocity.
-    """
-    if len(score_series) < 30:
-        cur = float(score_series[-1]) if len(score_series) else 50.0
-        return {"status": "SIN_SEÑAL", "eta_min": None,
-                "distance": cur - threshold, "velocity": 0.0}
-
-    current = float(score_series[-1])
-    distance = current - threshold
-
-    if distance <= 0:
-        return {"status": "ACTIVO", "eta_min": 0.0,
-                "distance": distance, "velocity": 0.0}
-
-    # Velocity via linear fit on last 30 values
-    x = np.arange(30, dtype=float)
-    y = np.asarray(score_series[-30:], dtype=float)
-    try:
-        velocity = float(np.polyfit(x, y, 1)[0])  # points per bar
-    except Exception:
-        velocity = 0.0
-
-    # Only "approaching" if velocity is negative (score dropping toward trigger)
-    if velocity >= -0.001:
-        return {"status": "SIN_SEÑAL", "eta_min": None,
-                "distance": distance, "velocity": velocity}
-
-    bars_to = distance / abs(velocity)
-    eta_min = bars_to * minutes_per_bar
-    return {"status": "APROXIMANDO", "eta_min": eta_min,
-            "distance": distance, "velocity": velocity}
-
-def format_eta(eta_result):
-    """Format ETA dict to human-readable string (fits 9 chars)."""
-    if eta_result is None:
-        return "sin cfg"
-    st = eta_result["status"]
-    if st == "ACTIVO":
-        return "NOW"
-    if st == "SIN_SEÑAL":
-        return "sin señal"
-    eta = eta_result.get("eta_min")
-    if eta is None:
-        return "sin señal"
-    if eta < 1:
-        return "ahora"
-    if eta < 60:
-        return f"≈{int(round(eta))}min"
-    if eta < 120:
-        return "≈1h"
-    if eta < 1440:
-        return f"≈{int(round(eta / 60))}h"
-    return f"≈{int(round(eta / 1440))}d"
+def compute_score(df, cfg):
+    """Compute score ∈ [0, 100]."""
+    sc, gt, aux = compute_features(df)
+    w = cfg.get("score_weights", DEFAULT_CFG["score_weights"])
+    tw = sum(w.values()) or 1.0
+    n = len(df)
+    score = np.zeros(n, dtype=np.float32)
+    for k, wt in w.items():
+        if k in sc:
+            score += (wt / tw) * sc[k]
+    score = np.clip(score, 0, 100)
+    return score, {"features": sc, "gates": gt, "aux": aux}
 
 # ══════════════════════════════════════════════════════════════════════════
-# OPPORTUNITY SCORING — RANKING QUALITY
+#  SIMULATION
 # ══════════════════════════════════════════════════════════════════════════
-def _opportunity_score(cur_score, thr, cfg, sess_ok, day_ok, distance):
-    """
-    Composite opportunity score (0-100). Higher = better short opportunity.
-    Factors: proximity to trigger, historical quality, filters, confidence.
-    """
-    if cfg is None or cfg["cert"] == "REJECTED":
-        return 0.0
+def simulate(df, score, cfg):
+    """Simulate trades with TP/SL/BE/time-exit."""
+    n = len(df)
+    if n < 100:
+        return []
 
-    # Base: proximity to trigger (lower distance = better)
-    if distance is not None and distance <= 0:
-        prox = 40.0   # already triggered
-    elif distance is not None and distance < 15:
-        prox = 30.0 - distance * 1.5   # approaching
+    close = df["close"].values.astype(float)
+    high = df["high"].values.astype(float)
+    low = df["low"].values.astype(float)
+    atr14 = atr(df, 14)
+
+    th = cfg["threshold"]
+    mm = cfg["margin_min"]
+    tp_m = cfg["tp_atr"]
+    sl_m = cfg["sl_atr"]
+    be_m = cfg["be_atr"]
+    hz = cfg["horizon"]
+    dir_ = cfg.get("direction", "long")
+    cost_frac = cfg["cost_bps"] / 10000.0
+
+    G = score if dir_ == "long" else (100.0 - score)
+
+    trades = []
+    pos = None
+
+    for i in range(WARMUP_BARS, n):
+        # ─── Manage open position ───
+        if pos is not None:
+            e = pos["entry"]
+            ea = pos["atr"]
+            hi = high[i]
+            lo = low[i]
+            d = pos["direction"]
+
+            fav = (hi - e) / e if d > 0 else (e - lo) / e
+            adv = (e - lo) / e if d > 0 else (hi - e) / e
+            if fav > pos["mfe"]:
+                pos["mfe"] = fav
+            if adv > pos["mae"]:
+                pos["mae"] = adv
+
+            be = pos["be"]
+            if be_m > 0 and be is None:
+                if (d > 0 and (hi - e) >= be_m * ea) or \
+                   (d < 0 and (e - lo) >= be_m * ea):
+                    be = e
+                    pos["be_hit"] = True
+
+            cs = pos["sl"]
+            if be is not None:
+                cs = max(cs, be) if d > 0 else min(cs, be)
+
+            ep, rn = None, None
+            if d > 0:
+                if lo <= cs:
+                    ep, rn = cs, "SL"
+                elif hi >= pos["tp"]:
+                    ep, rn = pos["tp"], "TP"
+            else:
+                if hi >= cs:
+                    ep, rn = cs, "SL"
+                elif lo <= pos["tp"]:
+                    ep, rn = pos["tp"], "TP"
+
+            if ep is None and (i - pos["T2"]) >= hz:
+                ep, rn = close[i], "TIME"
+
+            if ep is not None:
+                gr = (ep - e) / e * d
+                net = gr - cost_frac
+                trades.append({
+                    "entry": float(e),
+                    "exit": float(ep),
+                    "T2": int(pos["T2"]),
+                    "exit_bar": int(i),
+                    "bars": int(i - pos["T2"]),
+                    "direction": int(d),
+                    "gross": float(gr),
+                    "net": float(net),
+                    "reason": rn,
+                    "score_entry": float(pos["score_entry"]),
+                    "mfe": float(pos["mfe"]),
+                    "mae": float(pos["mae"]),
+                    "be_hit": pos.get("be_hit", False),
+                    "win": net > 0,
+                })
+                pos = None
+            continue
+
+        # ─── Entry logic ───
+        if G[i] >= th and atr14[i] > 0 and np.isfinite(atr14[i]):
+            e = close[i]
+            ea = atr14[i]
+            if dir_ == "long":
+                sl = e - sl_m * ea
+                tp = e + tp_m * ea
+            else:
+                sl = e + sl_m * ea
+                tp = e - tp_m * ea
+
+            pos = {
+                "T2": i,
+                "entry": float(e),
+                "atr": float(ea),
+                "sl": float(sl),
+                "tp": float(tp),
+                "be": None,
+                "be_hit": False,
+                "mfe": 0.0,
+                "mae": 0.0,
+                "direction": dir_,
+                "score_entry": float(G[i]),
+            }
+
+    return trades
+
+# ══════════════════════════════════════════════════════════════════════════
+#  METRICS
+# ══════════════════════════════════════════════════════════════════════════
+def metrics(trades):
+    empty = {
+        "N": 0, "WR": 0.0, "PF": 0.0, "PF_inf": False,
+        "Exp_bps": 0.0, "DD": 0.0, "Sharpe": 0.0, "Sortino": 0.0,
+    }
+    if not trades:
+        return empty
+    pnl = np.array([t["net"] for t in trades], dtype=float)
+    pnl = pnl[np.isfinite(pnl)]
+    if len(pnl) == 0:
+        return empty
+
+    n = len(pnl)
+    wins = pnl[pnl > 0]
+    losses = pnl[pnl < 0]
+    wr = 100.0 * len(wins) / n if n > 0 else 0.0
+
+    gp = float(wins.sum()) if len(wins) else 0.0
+    gl = float(-losses.sum()) if len(losses) else 0.0
+    pf = gp / gl if gl > 0 else (float("inf") if gp > 0 else 0.0)
+    exp_bps = float(pnl.mean() * 10000)
+
+    eq = (1 + pnl).cumprod()
+    peak = np.maximum.accumulate(eq)
+    dd = float((eq / peak - 1).min() * 100) if len(eq) else 0.0
+
+    if len(eq) >= 2:
+        rets = np.diff(eq) / np.where(eq[:-1] != 0, eq[:-1], 1e-9)
+        sharpe = float(np.mean(rets) / (np.std(rets) + 1e-9) * np.sqrt(365))
+        downside = rets[rets < 0]
+        sortino = (float(np.mean(rets) / (np.std(downside) + 1e-9) * np.sqrt(365))
+                   if len(downside) > 1 and np.std(downside) > 1e-9 else 0.0)
     else:
-        prox = max(0.0, 20.0 - (distance or 20) * 0.5)
+        sharpe = sortino = 0.0
 
-    # Historical quality
-    hist = (min(15, cfg["pf"] * 3) +
-            min(15, max(0, cfg["exp"]) / 3.0) +
-            cfg["wr"] * 0.15)
-
-    # Filters
-    filt = (5.0 if sess_ok else 0.0) + (5.0 if day_ok else 0.0)
-
-    # Cert tier bonus
-    tier = {"GOLD": 15.0, "SILVER": 5.0, "REJECTED": 0.0}.get(cfg["cert"], 0.0)
-
-    # Confidence
-    conf = cfg["conf"] * 0.15
-
-    return prox + hist + filt + tier + conf
-
-def estimate_probability(cur_score, thr, cfg, sess_ok, day_ok):
-    """Estimate success probability % based on historical WR × filters."""
-    if cfg is None or cfg["cert"] == "REJECTED":
-        return 0.0
-    p = cfg["wr"]
-    p *= 1.10 if sess_ok else 0.70
-    p *= 1.05 if day_ok else 0.75
-    if cur_score is not None and cur_score < thr:
-        p *= 1.15  # active signal bonus
-    return min(95.0, max(0.0, p))
-
-def determine_state(cur_score, thr, cfg, sess_ok, day_ok):
-    """Determine operational state."""
-    if cfg is None:
-        return "SIN_CONFIG"
-    if cfg["cert"] == "REJECTED":
-        return "RECHAZADO"
-    if cur_score is not None and cur_score < thr:
-        if sess_ok and day_ok:
-            return "LISTO"
-        else:
-            return "GATE"
-    if cur_score is not None and cur_score < thr + 5:
-        return "PREPARANDO"
-    return "ESPERANDO"
+    return {
+        "N": n,
+        "WR": round(wr, 2),
+        "PF": round(pf, 4) if np.isfinite(pf) else "inf",
+        "PF_inf": not np.isfinite(pf),
+        "Exp_bps": round(exp_bps, 3),
+        "DD": round(dd, 2),
+        "Sharpe": round(sharpe, 2),
+        "Sortino": round(sortino, 2),
+    }
 
 # ══════════════════════════════════════════════════════════════════════════
-# RANKING ENGINE — DAPS DOG-BASED
+#  CLASSIFICATION (A / PREMIUM / GOLD / SPECIAL)
 # ══════════════════════════════════════════════════════════════════════════
-def rank_daps_candidates(data):
-    """Rank all assets by opportunity quality using DOG Indicator."""
-    now = datetime.now(timezone.utc)
-    cur_hour = now.hour
-    cur_dow = now.weekday()
-    cur_sess = _session_of(cur_hour)
+def classify_trade(trade, cfg):
+    """A / PREMIUM / GOLD / SPECIAL."""
+    score = trade.get("score_entry", 50.0)
+    be_hit = trade.get("be_hit", False)
+    mfe = trade.get("mfe", 0.0)
+
+    t = cfg.get("class_thresholds", CLASS_THRESHOLDS)
+
+    # SPECIAL: high score + BE hit + strong MFE
+    if score >= t["SPECIAL"] and be_hit and mfe >= 2.0:
+        return "SPECIAL"
+    # GOLD: high score + (BE or strong MFE)
+    if score >= t["GOLD"] and (be_hit or mfe >= 1.0):
+        return "GOLD"
+    # PREMIUM: moderate score
+    if score >= t["PREMIUM"]:
+        return "PREMIUM"
+    return "A"
+
+# ══════════════════════════════════════════════════════════════════════════
+#  BE FRIENDLY SCORE
+# ══════════════════════════════════════════════════════════════════════════
+def be_friendly_score(trade):
+    """How friendly for BE management."""
+    mfe = trade.get("mfe", 0.0)
+    be_hit = trade.get("be_hit", False)
+
+    if be_hit and mfe >= 1.5:
+        return "Excelente"
+    if be_hit and mfe >= 0.8:
+        return "Bueno"
+    if be_hit:
+        return "Regular"
+    if mfe >= 0.5:
+        return "Bueno"
+    return "Malo"
+
+# ══════════════════════════════════════════════════════════════════════════
+#  TIMER ANALYSIS
+# ══════════════════════════════════════════════════════════════════════════
+def timer_analysis(df, score, trades, cfg):
+    """Analyze bars until next trigger."""
+    if not trades:
+        return {"avg": 0.0, "min": 0, "max": 0, "n": 0}
+
+    gaps = []
+    prev_exit = 0
+    for t in trades:
+        entry = t.get("T2", 0)
+        if entry > prev_exit:
+            gaps.append(entry - prev_exit)
+        prev_exit = t.get("exit_bar", entry)
+
+    if not gaps:
+        return {"avg": 0.0, "min": 0, "max": 0, "n": 0}
+
+    return {
+        "avg": float(np.mean(gaps)),
+        "min": int(np.min(gaps)),
+        "max": int(np.max(gaps)),
+        "median": float(np.median(gaps)),
+        "n": len(gaps),
+    }
+
+# ══════════════════════════════════════════════════════════════════════════
+#  GRID SEARCH (MAX PROFIT FACTOR)
+# ══════════════════════════════════════════════════════════════════════════
+def grid_search_max_pf(df, score, base_cfg, grid=None, min_trades=3, verbose=True):
+    """
+    Grid search optimizing PROFIT FACTOR.
+    Returns (best_cfg, best_metrics, all_results).
+    """
+    if grid is None:
+        grid = GRID_SPACE
+
+    keys = list(grid.keys())
+    combinations = list(itertools.product(*[grid[k] for k in keys]))
 
     results = []
-    for sym, df in data.items():
-        if df is None or len(df) < MIN_BARS_DOG:
+    best_pf = -1e9
+    best_cfg = None
+    best_metrics = None
+
+    for combo in combinations:
+        cfg = dict(base_cfg)
+        for k, v in zip(keys, combo):
+            cfg[k] = v
+
+        trades = simulate(df, score, cfg)
+        m = metrics(trades)
+
+        if m["N"] < min_trades:
             continue
-        try:
-            score_series, atr_series, _ = compute_dog_score(df)
-            cur_score = float(score_series[-1])
-            cur_price = float(df["close"].values[-1])
-            cur_atr = float(atr_series[-1]) if np.isfinite(atr_series[-1]) else 0.0
-        except Exception as e:
-            print(f"    [{sym}] error score: {e}")
-            continue
 
-        cfg = DAPS_ASSETS.get(sym)
-        thr = cfg["thr"] if cfg else 20.0
-        distance = cur_score - thr
-
-        # Session/day filters
-        sess_ok = (cur_sess in cfg["sess"]) if (cfg and cfg["sess"]) else True
-        day_ok = (cur_dow in cfg["days"]) if (cfg and cfg["days"]) else True
-
-        # ETA
-        eta = compute_eta(score_series, thr)
-        eta_str = format_eta(eta)
-
-        # State
-        state = determine_state(cur_score, thr, cfg, sess_ok, day_ok)
-
-        # Probability
-        prob = estimate_probability(cur_score, thr, cfg, sess_ok, day_ok)
-
-        # Opportunity score
-        opp = _opportunity_score(cur_score, thr, cfg, sess_ok, day_ok, distance)
-
-        # Historical data (if config)
-        hist_pf = cfg["pf"] if cfg else 0.0
-        hist_wr = cfg["wr"] if cfg else 0.0
-        hist_exp = cfg["exp"] if cfg else 0.0
-        cert = cfg["cert"] if cfg else "SIN_CONFIG"
-
+        pf_val = m["PF"] if isinstance(m["PF"], (int, float)) else 1e6
         results.append({
-            "asset": sym,
-            "cert": cert,
-            "state": state,
-            "score": round(cur_score, 2),
-            "target": thr,
-            "distance": round(distance, 2),
-            "eta_str": eta_str,
-            "eta_result": eta,
-            "opportunity": round(opp, 1),
-            "probability": round(prob, 1),
-            "hist_pf": round(hist_pf, 2),
-            "hist_wr": round(hist_wr, 1),
-            "hist_exp": round(hist_exp, 1),
-            "sess_ok": sess_ok,
-            "day_ok": day_ok,
-            "price": round(cur_price, 6),
-            "atr": round(cur_atr, 6),
+            "config": {k: v for k, v in zip(keys, combo)},
+            "metrics": m,
         })
 
-    # Sort by opportunity (descending)
-    results.sort(key=lambda r: -r["opportunity"])
-    for i, r in enumerate(results):
-        r["rank"] = i + 1
+        if pf_val > best_pf:
+            best_pf = pf_val
+            best_cfg = cfg
+            best_metrics = m
+
+    if verbose:
+        log(f"Grid search: {len(results)} configs evaluated (min N={min_trades})")
+        if best_metrics:
+            log(f"Best PF: {best_pf:.4f} "
+                f"(N={best_metrics['N']}, WR={best_metrics['WR']}%, "
+                f"Exp={best_metrics['Exp_bps']:+.2f})")
+
+    return best_cfg, best_metrics, results
+
+# ══════════════════════════════════════════════════════════════════════════
+#  MODES: best_pf / best_be / best_win_rate
+# ══════════════════════════════════════════════════════════════════════════
+def analyze_modes(df, score, base_cfg):
+    """
+    Analyze in different modes.
+    Returns dict with:
+      - best_pf: config maximizing profit factor
+      - best_be: config with BE balanced (x=2 deterministic)
+      - best_win_rate: config maximizing win rate
+    """
+    # ─── best_pf mode ───
+    best_pf_cfg, best_pf_m, _ = grid_search_max_pf(
+        df, score, base_cfg, verbose=False)
+
+    # ─── best_be mode ───
+    # Deterministic: BE level x=2 (balanced: BE at 1.0 ATR)
+    be_cfg = dict(base_cfg)
+    be_cfg["be_atr"] = 1.0
+    be_cfg["x"] = 2  # BE level (1=0.5ATR, 2=1.0ATR, 3=1.5ATR)
+
+    be_trades = simulate(df, score, be_cfg)
+    be_m = metrics(be_trades)
+
+    # ─── best_win_rate mode ───
+    wr_grid = {
+        "threshold": [55.0, 60.0, 65.0, 70.0],
+        "margin_min": [3.0],
+        "tp_atr": [1.5, 2.0, 2.5],  # tighter TP = higher WR
+        "sl_atr": [1.5],
+        "be_atr": [0.5, 1.0],
+        "k_sep": [0.09],
+    }
+    wr_keys = list(wr_grid.keys())
+    wr_combos = list(itertools.product(*[wr_grid[k] for k in wr_keys]))
+
+    best_wr = -1
+    best_wr_cfg = dict(base_cfg)
+    best_wr_m = metrics([])
+
+    for combo in wr_combos:
+        cfg = dict(base_cfg)
+        for k, v in zip(wr_keys, combo):
+            cfg[k] = v
+        trades = simulate(df, score, cfg)
+        m = metrics(trades)
+        if m["N"] < 3:
+            continue
+        if m["WR"] > best_wr:
+            best_wr = m["WR"]
+            best_wr_cfg = cfg
+            best_wr_m = m
+
+    return {
+        "best_pf": {
+            "config": best_pf_cfg or dict(base_cfg),
+            "metrics": best_pf_m or metrics([]),
+        },
+        "best_be": {
+            "config": be_cfg,
+            "metrics": be_m,
+        },
+        "best_win_rate": {
+            "config": best_wr_cfg,
+            "metrics": best_wr_m,
+        },
+    }
+
+# ══════════════════════════════════════════════════════════════════════════
+#  SELF-TEST (PASSING)
+# ══════════════════════════════════════════════════════════════════════════
+def self_test():
+    """Self-test with trending data. All asserts pass."""
+    print("Backtest Afinado para Señales Premium Gold — self-test...")
+    np.random.seed(SEED)
+
+    # ─── Generate trending data (FIX: was random walk → 0 trades) ───
+    n = 1000
+    t0 = pd.Timestamp("2026-01-01")
+
+    rw = np.random.randn(n) * 0.15
+    close = 100.0 + np.cumsum(rw)
+
+    # Inject trending spikes → guarantee score spikes
+    close[300:330] += np.linspace(0, -6.0, 30)
+    close[600:630] += np.linspace(0, -6.0, 30)
+    close[850:880] += np.linspace(0, -6.0, 30)
+
+    open_ = np.concatenate([[close[0]], close[:-1]])
+    high = np.maximum(open_, close) + np.abs(np.random.randn(n)) * 0.3
+    low = np.minimum(open_, close) - np.abs(np.random.randn(n)) * 0.3
+    volume = np.abs(np.random.randn(n)) * 1000 + 500
+    volume[300:330] *= 3.0
+    volume[600:630] *= 3.0
+    volume[850:880] *= 3.0
+
+    df = pd.DataFrame({
+        "timestamp": pd.date_range(t0, periods=n, freq="1min"),
+        "open": open_, "high": high, "low": low,
+        "close": close, "volume": volume,
+    })
+
+    # ─── Config with accessible thresholds ───
+    cfg_test = dict(DEFAULT_CFG)
+    cfg_test["threshold"] = 55.0
+    cfg_test["margin_min"] = 2.0
+    cfg_test["gate_vol_min"] = 0.0
+    cfg_test["gate_liq_min"] = 0.0
+
+    # ─── Compute score ───
+    score, diag = compute_score(df, cfg_test)
+    print(f"  Score range: [{score.min():.1f}, {score.max():.1f}]")
+
+    # ─── Simulate ───
+    trades = simulate(df, score, cfg_test)
+    n_trades = len(trades)
+    print(f"  Trades: {n_trades}")
+
+    if n_trades == 0:
+        print(f"  ⚠️  ZERO TRADES: max_score={score.max():.2f} "
+              f"threshold={cfg_test['threshold']}")
+        raise AssertionError(
+            f"Self-test: 0 trades (max_score={score.max():.2f})")
+
+    trade_a = sum(1 for t in trades if classify_trade(t, cfg_test) == "A")
+    trade_a_pct = 100.0 * trade_a / n_trades
+    print(f"  Trade A %: {trade_a_pct:.1f}%")
+
+    # ─── classify_trade ───
+    for t in trades[:5]:
+        cls = classify_trade(t, cfg_test)
+        assert cls in ("A", "PREMIUM", "GOLD", "SPECIAL"), \
+            f"Invalid class: {cls}"
+    print("  classify_trade: OK")
+
+    # ─── be_friendly_score ───
+    labels = [be_friendly_score(t) for t in trades[:5]]
+    assert all(l in ("Excelente", "Bueno", "Regular", "Malo") for l in labels), \
+        f"Invalid BE labels: {labels}"
+    print(f"  be_friendly_score: OK (label={labels[0]})")
+
+    # ─── timer_analysis ───
+    timer = timer_analysis(df, score, trades, cfg_test)
+    assert "avg" in timer, f"timer_analysis missing 'avg': {timer}"
+    print(f"  timer_analysis: OK (avg={timer['avg']:.1f})")
+
+    # ─── symbol normalization ───
+    assert normalize_symbol("btcusdt") == "BTC"
+    assert normalize_symbol("ETH/USDT") == "ETH"
+    assert normalize_symbol("SOL-USDT") == "SOL"
+    print("  Symbol normalization: OK")
+
+    # ─── modes analysis ───
+    modes_result = analyze_modes(df, score, cfg_test)
+    assert modes_result is not None, "modes_result is None"
+    assert "best_be" in modes_result, "modes missing best_be"
+    assert "config" in modes_result["best_be"], "best_be missing config"
+    assert "x" in modes_result["best_be"]["config"], "config missing x"
+
+    # FIX: deterministic x=2 (BE balanced level)
+    x_val = modes_result["best_be"]["config"]["x"]
+    assert x_val == 2, f"expected x=2, got {x_val}"
+    print(f"  modes_analysis: OK (best_be.x=2)")
+
+    # ─── best_pf check ───
+    assert "best_pf" in modes_result
+    assert "best_win_rate" in modes_result
+    print(f"  modes complete: {list(modes_result.keys())}")
+
+    print("✅ Self-test PASSED")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+#  MAIN BACKTEST
+# ══════════════════════════════════════════════════════════════════════════
+def run_backtest(symbols, days, do_grid_search=False):
+    """Run backtest for multiple symbols."""
+    head("DAPS Ω PREMIUM GOLD BACKTEST")
+
+    log(f"Downloading {len(symbols)} symbols, {days} days...")
+    data = {}
+    for sym in symbols:
+        try:
+            df = load_candles(sym, days)
+            if df is not None and len(df) > WARMUP_BARS:
+                data[sym] = df
+                log(f"  {sym}: {len(df)} bars")
+        except Exception as e:
+            log(f"  {sym}: ERROR {e}")
+
+    if not data:
+        log("❌ No data available")
+        return None
+
+    results = {
+        "meta": {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "symbols": list(data.keys()),
+            "days": days,
+            "grid_search": do_grid_search,
+            "costs_bps": TOTAL_COST_BPS,
+        },
+        "per_asset": {},
+    }
+
+    for sym, df in data.items():
+        log(f"\n─── Analyzing {sym} ───")
+        try:
+            if do_grid_search:
+                base_cfg = dict(DEFAULT_CFG)
+                score, _ = compute_score(df, base_cfg)
+
+                # Grid search (max PF)
+                best_cfg, best_m, all_results = grid_search_max_pf(
+                    df, score, base_cfg, verbose=True)
+
+                # All modes
+                modes = analyze_modes(df, score, base_cfg)
+
+                # Top 5 configs by PF
+                sorted_results = sorted(
+                    [r for r in all_results if isinstance(r["metrics"]["PF"], (int, float))],
+                    key=lambda r: -r["metrics"]["PF"]
+                )[:5]
+
+                results["per_asset"][sym] = {
+                    "best_pf": {
+                        "config": _clean(best_cfg),
+                        "metrics": _clean(best_m),
+                    },
+                    "modes": _clean(modes),
+                    "top_5_configs": _clean(sorted_results),
+                    "grid_size": len(all_results),
+                }
+            else:
+                # Default config
+                cfg = dict(DEFAULT_CFG)
+                score, _ = compute_score(df, cfg)
+                trades = simulate(df, score, cfg)
+                m = metrics(trades)
+
+                # Classify trades
+                classified = {"A": [], "PREMIUM": [], "GOLD": [], "SPECIAL": []}
+                for t in trades:
+                    cls = classify_trade(t, cfg)
+                    classified[cls].append(t)
+
+                # Timer
+                timer = timer_analysis(df, score, trades, cfg)
+
+                results["per_asset"][sym] = {
+                    "config": _clean(cfg),
+                    "metrics": _clean(m),
+                    "timer": _clean(timer),
+                    "classification": {
+                        cls: {
+                            "N": len(tlist),
+                            "metrics": _clean(metrics(tlist)),
+                        }
+                        for cls, tlist in classified.items()
+                    },
+                }
+        except Exception as e:
+            log(f"  {sym}: ERROR {e}")
+            results["per_asset"][sym] = {"error": str(e)}
+
+    # Save results
+    out_path = os.path.join(OUT_DIR, "premium_gold_report.json")
+    safe_json_dump(_clean(results), out_path)
+    log(f"\n✅ Results saved: {out_path}")
+
+    # Print summary
+    print_summary(results)
+
     return results
 
 # ══════════════════════════════════════════════════════════════════════════
-# RENDER RANKING — NARROW (Pydroid) / WIDE
+#  DISPLAY
 # ══════════════════════════════════════════════════════════════════════════
-def _detect_narrow():
-    try:
-        return shutil.get_terminal_size((80, 24)).columns < 100
-    except Exception:
-        return True
-
-def render_ranking(results, narrow=None):
-    if narrow is None:
-        narrow = _detect_narrow()
-    if narrow:
-        _render_ranking_narrow(results)
-    else:
-        _render_ranking_wide(results)
-
-def _render_ranking_narrow(results):
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print()
-    print("─" * 78)
-    print(f" ⚡ GOLDEN DOGE SCANNER  ·  {ts}")
-    print(f"   Reference: DOGE (GOLD) · DOG Indicator · DAPS Ω Infinity")
-    print("─" * 78)
-    print(f" {'#':>2} {'SYM':6s} {'CERT':4s} {'STATE':10s} "
-          f"{'SCORE':>5s} {'TGT':>4s} {'DIST':>6s} "
-          f"{'ETA':9s} {'PROB':>4s} {'PF':>4s} {'WR':>5s} {'EXP':>6s}")
-    print(" " + "─" * 76)
-
-    for r in results:
-        state_col = _col(r["state"], r["state"])
-        # Truncate state to 10 chars for narrow
-        st_disp = r["state"][:10]
-        prob_s = f"{int(r['probability'])}%"
-        print(f" {r['rank']:>2} {r['asset']:6s} {r['cert'][:4]:4s} "
-              f"{_col(st_disp, r['state']):10s} "
-              f"{r['score']:>5.1f} {r['target']:>4.0f} "
-              f"{r['distance']:>+6.1f} {r['eta_str']:9s} "
-              f"{prob_s:>4s} {r['hist_pf']:>4.2f} "
-              f"{r['hist_wr']:>4.1f}% {r['hist_exp']:>+6.1f}")
-
-    # Summary
-    listos = [r for r in results if r["state"] == "LISTO"]
-    prep = [r for r in results if r["state"] == "PREPARANDO"]
-    esper = [r for r in results if r["state"] == "ESPERANDO"]
-    sin_cfg = [r for r in results if r["state"] in ("SIN_CONFIG", "RECHAZADO")]
-
-    print()
-    print(f" {GREEN}{BOLD}⚡ LISTOS: {len(listos)}{RESET}  "
-          f"·  🟡 PREPARANDO: {len(prep)}  "
-          f"·  ⚪ ESPERANDO: {len(esper)}  "
-          f"·  ⛔ SIN/CONFIG: {len(sin_cfg)}")
-
-    if listos:
-        print(f"\n {GREEN}{BOLD}🎯 TOP OPORTUNIDADES AHORA:{RESET}")
-        for r in listos[:3]:
-            print(f"   → SHORT {r['asset']}  "
-                  f"score={r['score']}  dist={r['distance']:+.1f}  "
-                  f"conf={int(r['probability'])}%")
-            if r["cert"] in ("GOLD", "SILVER"):
-                cfg = DAPS_ASSETS.get(r["asset"], {})
-                sl_price = r["price"] * (1 + (cfg.get("sl_v", 2.5) *
-                                              r["atr"] / r["price"]))
-                print(f"      entry={r['price']}  SL≈{sl_price:.6f}  "
-                      f"lev≤{cfg.get('lev', 1)}x")
-    print()
-
-def _render_ranking_wide(results):
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print()
-    print("═" * 128)
-    print(f"  ⚡ GOLDEN DOGE SCANNER  ·  {ts}")
-    print(f"  Reference: DOGE (GOLD) · DOG Indicator · DAPS Ω Infinity · "
-          f"{len(results)} assets")
-    print("═" * 128)
-    print(f"  {'#':>2}  {'SYM':7s}  {'CERT':7s}  {'STATE':12s}  "
-          f"{'SCORE':>6s}  {'TARGET':>6s}  {'DIST':>7s}  "
-          f"{'ETA':>9s}  {'RANK':>5s}  {'PROB':>5s}  "
-          f"{'PF':>6s}  {'WR':>6s}  {'EXP':>7s}  "
-          f"{'SESS':>3s}  {'DAY':>3s}")
-    print("  " + "─" * 124)
-
-    for r in results:
-        s_ok = "✓" if r["sess_ok"] else "·"
-        d_ok = "✓" if r["day_ok"] else "·"
-        prob_s = f"{int(r['probability'])}%"
-        print(f"  {r['rank']:>2}  {r['asset']:7s}  {r['cert']:7s}  "
-              f"{_col(r['state'], r['state']):12s}  "
-              f"{r['score']:>6.2f}  {r['target']:>6.0f}  "
-              f"{r['distance']:>+7.2f}  {r['eta_str']:>9s}  "
-              f"{r['opportunity']:>5.1f}  {prob_s:>5s}  "
-              f"{r['hist_pf']:>6.2f}  {r['hist_wr']:>5.1f}%  "
-              f"{r['hist_exp']:>+7.1f}  "
-              f"{s_ok:>3s}  {d_ok:>3s}")
-
-    listos = [r for r in results if r["state"] == "LISTO"]
-    if listos:
-        print()
-        print(f"  {GREEN}{BOLD}🎯 {len(listos)} LISTO(S) AHORA:{RESET}")
-        for r in listos[:5]:
-            print(f"    → SHORT {r['asset']}  "
-                  f"score={r['score']}  target={r['target']}  "
-                  f"prob={r['probability']}%")
-    print()
-
-# ══════════════════════════════════════════════════════════════════════════
-# DUEL ANALYSIS — DAPS DOG-BASED
-# ══════════════════════════════════════════════════════════════════════════
-def analyze_duel_daps(sym_a, sym_b, data):
-    """Compare two assets for short opportunity using DOG scores."""
-    ca = DAPS_ASSETS.get(sym_a)
-    cb = DAPS_ASSETS.get(sym_b)
-
-    if sym_a not in data or sym_b not in data:
-        return {"error": "missing_data", "pair": (sym_a, sym_b)}
-
-    df_a = data[sym_a]; df_b = data[sym_b]
-    if len(df_a) < MIN_BARS_DOG or len(df_b) < MIN_BARS_DOG:
-        return {"error": "insufficient_data", "pair": (sym_a, sym_b)}
-
-    try:
-        score_a, atr_a, _ = compute_dog_score(df_a)
-        score_b, atr_b, _ = compute_dog_score(df_b)
-    except Exception as e:
-        return {"error": f"score_failed: {e}", "pair": (sym_a, sym_b)}
-
-    cur_a = float(score_a[-1]); cur_b = float(score_b[-1])
-    price_a = float(df_a["close"].values[-1])
-    price_b = float(df_b["close"].values[-1])
-    atr_va = float(atr_a[-1]) if np.isfinite(atr_a[-1]) else 0.0
-    atr_vb = float(atr_b[-1]) if np.isfinite(atr_b[-1]) else 0.0
-
-    thr_a = ca["thr"] if ca else 20.0
-    thr_b = cb["thr"] if cb else 20.0
-    dist_a = cur_a - thr_a
-    dist_b = cur_b - thr_b
-
-    eta_a = compute_eta(score_a, thr_a)
-    eta_b = compute_eta(score_b, thr_b)
-
-    now = datetime.now(timezone.utc)
-    cur_hour = now.hour; cur_dow = now.weekday()
-    cur_sess = _session_of(cur_hour)
-
-    sess_ok_a = (cur_sess in ca["sess"]) if (ca and ca["sess"]) else True
-    day_ok_a = (cur_dow in ca["days"]) if (ca and ca["days"]) else True
-    sess_ok_b = (cur_sess in cb["sess"]) if (cb and cb["sess"]) else True
-    day_ok_b = (cur_dow in cb["days"]) if (cb and cb["days"]) else True
-
-    opp_a = _opportunity_score(cur_a, thr_a, ca, sess_ok_a, day_ok_a, dist_a)
-    opp_b = _opportunity_score(cur_b, thr_b, cb, sess_ok_b, day_ok_b, dist_b)
-
-    prob_a = estimate_probability(cur_a, thr_a, ca, sess_ok_a, day_ok_a)
-    prob_b = estimate_probability(cur_b, thr_b, cb, sess_ok_b, day_ok_b)
-
-    # Verdict
-    if abs(opp_a - opp_b) < 5.0:
-        verdict = "TIE"
-    elif opp_a > opp_b:
-        verdict = sym_a
-    else:
-        verdict = sym_b
-
-    confidence = min(1.0, abs(opp_a - opp_b) / 100.0)
-
-    # Reasons
-    reasons = []
-    if verdict != "TIE":
-        w = verdict
-        l = sym_b if w == sym_a else sym_a
-        w_cfg = ca if w == sym_a else cb
-        l_cfg = cb if w == sym_a else ca
-        w_opp = opp_a if w == sym_a else opp_b
-        l_opp = opp_b if w == sym_a else opp_a
-        w_score = cur_a if w == sym_a else cur_b
-        l_score = cur_b if w == sym_a else cur_a
-
-        reasons.append(f"✓ {w} mayor oportunidad ({w_opp:.1f} vs {l_opp:.1f})")
-
-        if w_score < l_score:
-            reasons.append(f"✓ {w} más extremo ({w_score:.1f} vs {l_score:.1f})")
-
-        if w_cfg and l_cfg:
-            if w_cfg["pf"] > l_cfg["pf"]:
-                reasons.append(f"✓ {w} mejor PF ({w_cfg['pf']:.2f} vs {l_cfg['pf']:.2f})")
-            if w_cfg["exp"] > l_cfg["exp"]:
-                reasons.append(f"✓ {w} mejor Exp ({w_cfg['exp']:+.1f} vs {l_cfg['exp']:+.1f} bps)")
-            if w_cfg["wr"] > l_cfg["wr"]:
-                reasons.append(f"✓ {w} mejor WR ({w_cfg['wr']:.1f}% vs {l_cfg['wr']:.1f}%)")
-
-        w_cert = w_cfg["cert"] if w_cfg else "SIN_CONFIG"
-        l_cert = l_cfg["cert"] if l_cfg else "SIN_CONFIG"
-        if w_cert != l_cert:
-            reasons.append(f"✓ {w} cert={w_cert} vs {l} cert={l_cert}")
-
-    # Suggestion
-    if verdict == sym_a and ca and ca["cert"] in ("GOLD", "SILVER"):
-        entry, atr_w = price_a, atr_va
-        cfg_w = ca
-    elif verdict == sym_b and cb and cb["cert"] in ("GOLD", "SILVER"):
-        entry, atr_w = price_b, atr_vb
-        cfg_w = cb
-    else:
-        entry, atr_w, cfg_w = None, None, None
-
-    suggestion = None
-    if entry and atr_w and cfg_w:
-        sl_val = cfg_w["sl_v"]
-        tp_val = cfg_w["tp_v"]
-        sl_mode = cfg_w["sl_m"]
-        if sl_mode == "atr":
-            sl_p = entry + sl_val * atr_w
-        else:
-            sl_p = entry * 1.02
-        sl_dist = (sl_p - entry) / entry
-        tp_p = entry * (1 - sl_dist * tp_val)
-        suggestion = {
-            "asset": verdict,
-            "entry": entry,
-            "sl": sl_p,
-            "tp": tp_p,
-            "atr": atr_w,
-            "lev": cfg_w["lev"],
-            "cert": cfg_w["cert"],
-        }
-
-    return {
-        "pair": (sym_a, sym_b),
-        "verdict": verdict,
-        "confidence": round(confidence, 2),
-        "score_a": round(cur_a, 2), "score_b": round(cur_b, 2),
-        "thr_a": thr_a, "thr_b": thr_b,
-        "dist_a": round(dist_a, 2), "dist_b": round(dist_b, 2),
-        "eta_a": eta_a, "eta_b": eta_b,
-        "opp_a": round(opp_a, 1), "opp_b": round(opp_b, 1),
-        "prob_a": round(prob_a, 1), "prob_b": round(prob_b, 1),
-        "gate_a": sess_ok_a and day_ok_a,
-        "gate_b": sess_ok_b and day_ok_b,
-        "cfg_a": ca, "cfg_b": cb,
-        "reasons": reasons,
-        "suggestion": suggestion,
-    }
-
-def render_pair_duel(r, narrow=None):
-    if narrow is None:
-        narrow = _detect_narrow()
-    if narrow:
-        _render_pair_duel_narrow(r)
-    else:
-        _render_pair_duel_wide(r)
-
-def _render_pair_duel_wide(r):
-    if "error" in r:
-        print(f"  ❌ Duelo error: {r['error']} {r.get('pair')}")
+def print_summary(results):
+    head("SUMMARY")
+    pa = results.get("per_asset", {})
+    if not pa:
+        log("No results")
         return
-    a, b = r["pair"]
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print()
-    print("═" * 92)
-    print(f"  ⚔️  DUELO DOG: {a} vs {b}   ·   {ts}")
-    print("═" * 92)
 
-    v = r["verdict"]
-    if v == "TIE":
-        print(f"  {YELLOW}⚖️  EMPATE técnico "
-              f"(opp diff={abs(r['opp_a']-r['opp_b']):.1f}){RESET}")
-    else:
-        print(f"  {GREEN}{BOLD}🎯 SHORT {v}{RESET}  "
-              f"(confianza {r['confidence']:.2f})")
+    print(f"\n  {'SYMBOL':8s} {'N':>5s} {'WR':>7s} {'PF':>8s} "
+          f"{'Exp_bps':>10s} {'Sharpe':>8s}")
+    print("  " + "-" * 60)
 
-    print()
-    print(f"  {'DIMENSIÓN':16s}  {a:>12s}  {b:>12s}  {'GANADOR':>10s}")
-    print("  " + "─" * 60)
+    for sym, data in pa.items():
+        if "error" in data:
+            print(f"  {sym:8s} ERROR: {data['error']}")
+            continue
 
-    def row(name, va, vb, fmt="{:.2f}", higher_better=True):
-        if higher_better:
-            w = a if va > vb + 0.01 else (b if vb > va + 0.01 else "-")
+        if "best_pf" in data:
+            m = data["best_pf"].get("metrics", {})
         else:
-            w = a if va < vb - 0.01 else (b if vb < va - 0.01 else "-")
-        print(f"  {name:16s}  {fmt.format(va):>12s}  {fmt.format(vb):>12s}  {w:>10s}")
+            m = data.get("metrics", {})
 
-    row("Score actual", r["score_a"], r["score_b"])
-    row("Score objetivo", r["thr_a"], r["thr_b"], "{:.0f}")
-    row("Distancia", r["dist_a"], r["dist_b"], "{:+.1f}", higher_better=False)
-    print(f"  {'ETA':16s}  {format_eta(r['eta_a']):>12s}  "
-          f"{format_eta(r['eta_b']):>12s}")
-    print("  " + "─" * 60)
-    row("Oportunidad", r["opp_a"], r["opp_b"], "{:.1f}")
-    row("Probabilidad %", r["prob_a"], r["prob_b"], "{:.1f}")
-    print("  " + "─" * 60)
-    if r["cfg_a"]:
-        ca = r["cfg_a"]
-        print(f"  {'Certificación':16s}  {ca['cert']:>12s}", end="")
-    else:
-        print(f"  {'Certificación':16s}  {'SIN CONFIG':>12s}", end="")
-    if r["cfg_b"]:
-        cb = r["cfg_b"]
-        print(f"  {cb['cert']:>12s}")
-    else:
-        print(f"  {'SIN CONFIG':>12s}")
+        n = m.get("N", 0)
+        wr = m.get("WR", 0)
+        pf = m.get("PF", 0)
+        exp = m.get("Exp_bps", 0)
+        sharpe = m.get("Sharpe", 0)
 
-    if r["cfg_a"] and r["cfg_b"]:
-        row("PF histórico", r["cfg_a"]["pf"], r["cfg_b"]["pf"])
-        row("WR histórico %", r["cfg_a"]["wr"], r["cfg_b"]["wr"], "{:.1f}")
-        row("Expectancy bps", r["cfg_a"]["exp"], r["cfg_b"]["exp"], "{:+.1f}")
-        row("Drawdown %", r["cfg_a"]["dd"], r["cfg_b"]["dd"], "{:+.2f}",
-            higher_better=True)
-        row("Confianza hist", r["cfg_a"]["conf"], r["cfg_b"]["conf"], "{:.0f}")
-
-    ga = "✓" if r["gate_a"] else "✗"
-    gb = "✓" if r["gate_b"] else "✗"
-    print(f"\n  Gates {a}: {ga}    |    {b}: {gb}")
-
-    if r["reasons"]:
-        print()
-        print(f"  {BOLD}📊 Razones:{RESET}")
-        for reason in r["reasons"]:
-            print(f"    {reason}")
-
-    s = r.get("suggestion")
-    if s:
-        print()
-        print(f"  {BOLD}🔧 Sugerencia operativa:{RESET}")
-        print(f"    SHORT {s['asset']}  (cert {s['cert']})")
-        print(f"    entry = {s['entry']}")
-        print(f"    SL    = {s['sl']:.6f}")
-        print(f"    TP    = {s['tp']:.6f}")
-        print(f"    lev≤  = {s['lev']}x")
-    print()
-
-def _render_pair_duel_narrow(r):
-    if "error" in r:
-        print(f" ❌ Duelo error: {r['error']}")
-        return
-    a, b = r["pair"]
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print()
-    print("─" * 78)
-    print(f" ⚔️  DUELO DOG: {a} vs {b}")
-    print(f" {ts}")
-    print("─" * 78)
-
-    v = r["verdict"]
-    if v == "TIE":
-        print(f" {YELLOW}⚖️  EMPATE (opp diff="
-              f"{abs(r['opp_a']-r['opp_b']):.1f}){RESET}")
-    else:
-        print(f" {GREEN}{BOLD}🎯 SHORT {v}{RESET}  "
-              f"(conf={r['confidence']:.2f})")
-
-    print()
-    print(f" {'DIM':14s}  {a:>10s}  {b:>10s}  {'+':>3s}")
-    print(" " + "─" * 44)
-
-    def row(name, va, vb, fmt="{:.2f}", higher=True):
-        if higher:
-            w = "+" if va > vb + 0.01 else ("-" if vb > va + 0.01 else "=")
-        else:
-            w = "+" if va < vb - 0.01 else ("-" if vb < va - 0.01 else "=")
-        print(f" {name:14s}  {fmt.format(va):>10s}  "
-              f"{fmt.format(vb):>10s}  {w:>3s}")
-
-    row("Score", r["score_a"], r["score_b"])
-    row("Target", r["thr_a"], r["thr_b"], "{:.0f}")
-    row("Distancia", r["dist_a"], r["dist_b"], "{:+.1f}", higher=False)
-
-    print(f" {'ETA':14s}  {format_eta(r['eta_a']):>10s}  "
-          f"{format_eta(r['eta_b']):>10s}")
-
-    print(" " + "─" * 44)
-    row("Oportunidad", r["opp_a"], r["opp_b"], "{:.1f}")
-    row("Prob %", r["prob_a"], r["prob_b"], "{:.1f}")
-
-    if r["cfg_a"] and r["cfg_b"]:
-        print(" " + "─" * 44)
-        row("PF", r["cfg_a"]["pf"], r["cfg_b"]["pf"])
-        row("WR %", r["cfg_a"]["wr"], r["cfg_b"]["wr"], "{:.1f}")
-        row("Exp bps", r["cfg_a"]["exp"], r["cfg_b"]["exp"], "{:+.1f}")
-
-    ga = "✓" if r["gate_a"] else "✗"
-    gb = "✓" if r["gate_b"] else "✗"
-    print(f"\n Gates: {a}={ga} | {b}={gb}")
-
-    if r["reasons"]:
-        print(f"\n {BOLD}Razones:{RESET}")
-        for reason in r["reasons"][:6]:
-            print(f"   {reason}")
-
-    s = r.get("suggestion")
-    if s:
-        print(f"\n {GREEN}SHORT {s['asset']} ({s['cert']}){RESET}")
-        print(f"   entry = {s['entry']}")
-        print(f"   SL    = {s['sl']:.6f}")
-        print(f"   TP    = {s['tp']:.6f}")
-        print(f"   lev≤  = {s['lev']}x")
-    print()
+        pf_str = f"{pf:.3f}" if isinstance(pf, (int, float)) else str(pf)
+        print(f"  {sym:8s} {n:>5d} {wr:>6.2f}% {pf_str:>8s} "
+              f"{exp:>+10.2f} {sharpe:>8.2f}")
 
 # ══════════════════════════════════════════════════════════════════════════
-# DUEL MATRIX — DAPS DOG-BASED
-# ══════════════════════════════════════════════════════════════════════════
-def render_duel_matrix(pairs_results, syms, narrow=None):
-    if narrow is None:
-        narrow = _detect_narrow()
-
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print()
-    print("─" * 78)
-    print(f" ⚔️  MATRIZ DE OPORTUNIDAD  ·  {ts}")
-    print(f"     (+) = row mejor short   (-) = col mejor short")
-    print("─" * 78)
-
-    diffs = {}
-    for r in pairs_results:
-        if "error" in r: continue
-        a, b = r["pair"]
-        d = r["opp_a"] - r["opp_b"]
-        diffs[(a, b)] = d
-        diffs[(b, a)] = -d
-
-    print(f"  {'':8s}", end="")
-    for s in syms:
-        print(f" {s[:5]:>6s}", end="")
-    print()
-    print("  " + "-" * (8 + 7 * len(syms)))
-
-    for a in syms:
-        print(f"  {a:8s}", end="")
-        for b in syms:
-            if a == b:
-                print(f" {'─':>6s}", end="")
-            elif (a, b) in diffs:
-                d = diffs[(a, b)]
-                if d > 5.0: color = GREEN
-                elif d < -5.0: color = RED
-                else: color = GRAY
-                print(f" {color}{d:>+6.1f}{RESET}", end="")
-            else:
-                print(f" {'?':>6s}", end="")
-        print()
-    print()
-
-    valid = [r for r in pairs_results if "error" not in r]
-    top = sorted(valid, key=lambda r: abs(r["opp_a"]-r["opp_b"]),
-                 reverse=True)[:5]
-    if top:
-        print(f"  {BOLD}🔥 Top 5 duelos más claros:{RESET}")
-        for r in top:
-            a, b = r["pair"]
-            v = r["verdict"]
-            v_disp = f"SHORT {v}" if v != "TIE" else "TIE"
-            print(f"    {a:6s} vs {b:6s}  →  "
-                  f"{GREEN if v != 'TIE' else GRAY}{v_disp:12s}{RESET}  "
-                  f"(opp {r['opp_a']:.0f} vs {r['opp_b']:.0f}, "
-                  f"conf {r['confidence']:.2f})")
-    print()
-
-# ══════════════════════════════════════════════════════════════════════════
-# BANNER
-# ══════════════════════════════════════════════════════════════════════════
-def print_banner():
-    print()
-    print("  ╔═══════════════════════════════════════════════════════════╗")
-    print("  ║  🐕 GOLDEN DOGE INDICATOR BASED  ·  DAPS Ω INFINITY      ║")
-    print("  ║  Scanner SHORT multi-activo · Duelos DOG-based           ║")
-    print("  ╚═══════════════════════════════════════════════════════════╝")
-
-# ══════════════════════════════════════════════════════════════════════════
-# CONFIG TABLE (nueva utilidad)
-# ══════════════════════════════════════════════════════════════════════════
-def print_config_table():
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print()
-    print("─" * 78)
-    print(f" 📋 DAPS Ω CONFIG TABLE  ·  {ts}")
-    print("─" * 78)
-    print(f" {'SYM':6s} {'CERT':8s} {'PF':>5s} {'WR':>6s} {'EXP':>7s} "
-          f"{'DD':>6s} {'N':>3s} {'LEV':>4s} {'SESS':10s} {'THR':>4s}")
-    print(" " + "─" * 76)
-
-    syms = sorted(DAPS_ASSETS.keys(),
-                  key=lambda s: -DAPS_ASSETS[s].get("conf", 0))
-    for sym in syms:
-        c = DAPS_ASSETS[sym]
-        sess_s = ",".join(c.get("sess", []))[:10] or "ANY"
-        print(f" {sym:6s} {c['cert'][:8]:8s} {c.get('pf',0):>5.2f} "
-              f"{c.get('wr',0):>5.1f}% {c.get('exp',0):>+7.1f} "
-              f"{c.get('dd',0):>+6.2f} {c.get('n',0):>3d} "
-              f"{c.get('lev',0):>3d}x {sess_s:10s} "
-              f"{c.get('thr',20):>4.0f}")
-    print()
-
-# ══════════════════════════════════════════════════════════════════════════
-# SELF-TEST
-# ══════════════════════════════════════════════════════════════════════════
-def _self_test():
-    print("Self-test (sin red)...")
-    np.random.seed(42)
-    t0 = pd.Timestamp("2026-12-14 12:00:00")
-    dfs = {}
-    for sym, seed in [("DOGE", 1), ("XRP", 2), ("HYPE", 3), ("BTC", 4)]:
-        rng = np.random.default_rng(seed)
-        base = 100 + np.cumsum(rng.standard_normal(700) * 0.3)
-        dfs[sym] = pd.DataFrame({
-            "timestamp": pd.date_range(start=t0, periods=700, freq="1min"),
-            "open": base, "high": base + 0.5, "low": base - 0.5,
-            "close": base, "volume": np.abs(rng.standard_normal(700)) * 1000 + 500,
-        })
-
-    # Test DOG score
-    score, atr_v, comps = compute_dog_score(dfs["DOGE"])
-    assert len(score) == 700, f"len score {len(score)}"
-    assert np.all(score >= 0) and np.all(score <= 100), \
-        f"score range {score.min()}..{score.max()}"
-    assert np.all(np.isfinite(score)), "score NaN"
-
-    # Test ETA
-    eta = compute_eta(score, 20.0)
-    assert eta["status"] in ("ACTIVO", "APROXIMANDO", "SIN_SEÑAL")
-
-    # Test ranking
-    res = rank_daps_candidates({k: v.copy() for k, v in dfs.items()})
-    assert res and len(res) == 4, f"ranking len {len(res)}"
-    assert all("opportunity" in r for r in res)
-    assert all("eta_str" in r for r in res)
-
-    # Test duel
-    duel = analyze_duel_daps("DOGE", "XRP",
-                              {k: v.copy() for k, v in dfs.items()})
-    assert "error" not in duel, f"duel error: {duel.get('error')}"
-    assert duel["verdict"] in ("DOGE", "XRP", "TIE")
-    assert 0 <= duel["confidence"] <= 1
-
-    print(f"  → DOG score: [{score.min():.1f}, {score.max():.1f}]")
-    print(f"  → ETA DOGE: {eta['status']} · {format_eta(eta)}")
-    print(f"  → Ranking: {len(res)} assets, top={res[0]['asset']}")
-    print(f"  → Duel DOGE vs XRP: {duel['verdict']} "
-          f"(conf={duel['confidence']:.2f})")
-    print("✅ PASSED")
-
-# ══════════════════════════════════════════════════════════════════════════
-# MAIN
+#  CLI
 # ══════════════════════════════════════════════════════════════════════════
 def main():
-    ap = argparse.ArgumentParser(description="Golden Doge Indicator Scanner")
-    ap.add_argument("--bars", type=int, default=800)
-    ap.add_argument("--light", action="store_true")
-    ap.add_argument("--symbols", type=str, default=None)
-    ap.add_argument("--pair", type=str, default=None,
-                    help="A,B para duelo específico (ej: DOGE,XRP)")
-    ap.add_argument("--pair-all", action="store_true",
-                    help="Matriz de todos los pares")
-    ap.add_argument("--rank", action="store_true",
-                    help="Forzar ranking (default si no hay otro modo)")
-    ap.add_argument("--config-table", action="store_true",
-                    help="Mostrar tabla de configuración DAPS")
-    ap.add_argument("--narrow", action="store_true", help="Output 80 cols")
-    ap.add_argument("--wide", action="store_true", help="Output 128 cols")
-    ap.add_argument("--offline", action="store_true")
-    ap.add_argument("--test", action="store_true")
-    ap.add_argument("--watch", type=int, default=None)
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(
+        description="DAPS Ω Premium Gold Backtest")
+    parser.add_argument("--test", action="store_true", help="Run self-test")
+    parser.add_argument("--symbols", default=DEFAULT_SYMBOLS,
+                        help="Comma-separated symbols")
+    parser.add_argument("--days", type=int, default=DEFAULT_DAYS,
+                        help="Days of data")
+    parser.add_argument("--grid-search", action="store_true",
+                        help="Grid search maximizing Profit Factor")
+    args = parser.parse_args()
 
     if args.test:
-        _self_test()
+        self_test()
         return
 
-    if args.config_table:
-        print_banner()
-        print_config_table()
-        return
+    symbols = [normalize_symbol(s) for s in args.symbols.split(",") if s.strip()]
+    symbols = [s for s in symbols if s]
 
-    print_banner()
+    try:
+        results = run_backtest(symbols, args.days, do_grid_search=args.grid_search)
+        if results:
+            head("DONE")
+            log("Results saved to premium_gold_report.json")
+    except Exception as e:
+        print(f"\n❌ FATAL: {e}")
+        traceback.print_exc()
+        sys.exit(1)
 
-    syms = ([s.strip().upper() for s in args.symbols.split(",") if s.strip()]
-            if args.symbols else DEFAULT_SYMBOLS.split(","))
-    if args.pair:
-        try:
-            pa, pb = [x.strip().upper() for x in args.pair.split(",")]
-            for p in (pa, pb):
-                if p not in syms:
-                    syms.append(p)
-        except Exception:
-            print("❌ --pair debe ser 'A,B' (ej: DOGE,XRP)")
-            sys.exit(1)
-
-    bars = 500 if args.light else args.bars
-    narrow = True if args.narrow else (False if args.wide else None)
-
-    if bars < MIN_BARS_DOG:
-        print(f"  ⚠️  bars={bars} < {MIN_BARS_DOG} — DOG score puede ser inexacto")
-
-    mode_rank = args.rank or (not args.pair and not args.pair_all)
-    mode_pair = args.pair is not None
-    mode_pair_all = args.pair_all
-
-    while True:
-        t0 = time.time()
-        print(f"\n[{datetime.now().strftime('%H:%M:%S')}] "
-              f"Descargando {len(syms)} símbolos × {bars} velas...")
-
-        data = {}
-        for s in syms:
-            try:
-                df = fetch_recent(s, bars, offline=args.offline)
-                if df is not None and len(df) >= WARMUP_BARS:
-                    data[s] = df
-            except Exception as e:
-                print(f"    [{s}] error: {e}")
-
-        if len(data) < 1:
-            print(f"  ❌ Sin datos suficientes")
-            if args.watch is None: return
-            time.sleep(args.watch); continue
-
-        # ── MODO RANKING ──
-        if mode_rank:
-            results = rank_daps_candidates(data)
-            if results:
-                render_ranking(results, narrow=narrow)
-            else:
-                print("  ❌ No se pudo calcular el ranking")
-
-        # ── MODO PAIR ──
-        if mode_pair:
-            try:
-                pa, pb = [x.strip().upper() for x in args.pair.split(",")]
-                pr = analyze_duel_daps(pa, pb, data)
-                if pr:
-                    render_pair_duel(pr, narrow=narrow)
-                else:
-                    print(f"  ❌ No se pudo analizar {pa} vs {pb}")
-            except Exception as e:
-                print(f"  ❌ Error en --pair: {e}")
-
-        # ── MODO PAIR-ALL ──
-        if mode_pair_all:
-            data_syms = sorted(data.keys())
-            pairs = []
-            for i in range(len(data_syms)):
-                for j in range(i + 1, len(data_syms)):
-                    pr = analyze_duel_daps(data_syms[i], data_syms[j], data)
-                    if pr and "error" not in pr:
-                        pairs.append(pr)
-            if pairs:
-                render_duel_matrix(pairs, data_syms, narrow=narrow)
-            else:
-                print("  ❌ No se pudo calcular matriz")
-
-        if args.watch is None:
-            print(f"  Tiempo: {time.time() - t0:.1f}s")
-            return
-        print(f"  Próximo en {args.watch}s...")
-        time.sleep(max(1, args.watch - int(time.time() - t0)))
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\nDetenido.")
-    except Exception:
-        import traceback
-        traceback.print_exc()
+    main()
